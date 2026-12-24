@@ -87,48 +87,134 @@ public enum RtiXmlGenerator {
         return ("", trimmed)
     }
 
+    /// Fast UTF-8 XML escaping: returns the original string untouched (no copy, no allocation) when it has no special bytes.
     public static func escapeText(_ raw: String) -> String {
-        var out = ""
-        out.reserveCapacity(raw.count + 8)
-        for ch in raw {
-            switch ch {
-            case "&": out.append("&amp;")
-            case "<": out.append("&lt;")
-            case ">": out.append("&gt;")
-            default: out.append(ch)
-            }
-        }
-        return out
+        escape(raw, attribute: false)
     }
 
     public static func escapeAttr(_ raw: String) -> String {
-        var out = ""
-        out.reserveCapacity(raw.count + 8)
-        for ch in raw {
-            switch ch {
-            case "&": out.append("&amp;")
-            case "<": out.append("&lt;")
-            case ">": out.append("&gt;")
-            case "\"": out.append("&quot;")
-            case "'": out.append("&apos;")
-            default: out.append(ch)
+        escape(raw, attribute: true)
+    }
+
+    @inline(__always)
+    private static func needsEscape(_ b: UInt8, attribute: Bool) -> Bool {
+        b == 38 || b == 60 || b == 62 || (attribute && (b == 34 || b == 39))
+    }
+
+    private static func escape(_ raw: String, attribute: Bool) -> String {
+        var clean = true
+        for b in raw.utf8 where needsEscape(b, attribute: attribute) {
+            clean = false
+            break
+        }
+        if clean { return raw }
+        var buf = XmlBuffer(capacity: raw.utf8.count + 16)
+        buf.appendEscaped(raw, attribute: attribute)
+        return buf.makeString()
+    }
+
+    /// Pre-reserved UTF-8 output buffer: static markup is appended as raw bytes, values are escaped/formatted in place.
+    private struct XmlBuffer {
+        var bytes: [UInt8]
+
+        init(capacity: Int) {
+            bytes = []
+            bytes.reserveCapacity(capacity)
+        }
+
+        @inline(__always)
+        mutating func raw(_ s: StaticString) {
+            s.withUTF8Buffer { bytes.append(contentsOf: $0) }
+        }
+
+        @inline(__always)
+        mutating func string(_ s: String) {
+            bytes.append(contentsOf: s.utf8)
+        }
+
+        @inline(__always)
+        mutating func appendEscaped(_ s: String, attribute: Bool) {
+            let handled: Void? = s.utf8.withContiguousStorageIfAvailable { buf in
+                var runStart = 0
+                var i = 0
+                let n = buf.count
+                while i < n {
+                    let b = buf[i]
+                    if RtiXmlGenerator.needsEscape(b, attribute: attribute) {
+                        if i > runStart { bytes.append(contentsOf: UnsafeBufferPointer(rebasing: buf[runStart..<i])) }
+                        appendReplacement(b)
+                        runStart = i + 1
+                    }
+                    i += 1
+                }
+                if n > runStart { bytes.append(contentsOf: UnsafeBufferPointer(rebasing: buf[runStart..<n])) }
+            }
+            if handled == nil {
+                for b in s.utf8 {
+                    if RtiXmlGenerator.needsEscape(b, attribute: attribute) {
+                        appendReplacement(b)
+                    } else {
+                        bytes.append(b)
+                    }
+                }
             }
         }
-        return out
-    }
 
-    private static func textElem(_ indent: String, _ tag: String, _ value: String) -> String {
-        "\(indent)<\(tag)>\(escapeText(value))</\(tag)>\n"
-    }
+        @inline(__always)
+        private mutating func appendReplacement(_ b: UInt8) {
+            switch b {
+            case 38: raw("&amp;")
+            case 60: raw("&lt;")
+            case 62: raw("&gt;")
+            case 34: raw("&quot;")
+            default: raw("&apos;")
+            }
+        }
 
-    private static func attrTextElem(
-        _ indent: String,
-        _ tag: String,
-        attrName: String,
-        attrValue: String,
-        _ value: String
-    ) -> String {
-        "\(indent)<\(tag) \(attrName)=\"\(escapeAttr(attrValue))\">\(escapeText(value))</\(tag)>\n"
+        /// `<open>escaped value</close>` where `open`/`close` carry their own indentation / newline.
+        @inline(__always)
+        mutating func text(_ open: StaticString, _ value: String, _ close: StaticString) {
+            raw(open)
+            appendEscaped(value, attribute: false)
+            raw(close)
+        }
+
+        @inline(__always)
+        mutating func money(_ open: StaticString, _ pence: Int64, _ close: StaticString) {
+            raw(open)
+            appendPence(pence)
+            raw(close)
+        }
+
+        mutating func appendPence(_ v: Int64) {
+            let absVal = v.magnitude
+            let pounds = absVal / 100
+            let rem = UInt8(truncatingIfNeeded: absVal % 100)
+            if v < 0 { bytes.append(45) }
+            appendUnsigned(pounds)
+            bytes.append(46)
+            bytes.append(48 &+ rem / 10)
+            bytes.append(48 &+ rem % 10)
+        }
+
+        mutating func appendInt(_ v: Int64) {
+            if v < 0 { bytes.append(45) }
+            appendUnsigned(v.magnitude)
+        }
+
+        @inline(__always)
+        private mutating func appendUnsigned(_ value: UInt64) {
+            var div: UInt64 = 1
+            while value / div >= 10 { div *= 10 }
+            while div > 0 {
+                bytes.append(48 &+ UInt8(truncatingIfNeeded: (value / div) % 10))
+                div /= 10
+            }
+        }
+
+        func makeString() -> String {
+            String(decoding: bytes, as: UTF8.self)
+        }
     }
 
     /// Render a well-formed GovTalk v2.0 + HMRC `FullPaymentSubmission-2027-v1-0` XML preview document.
@@ -145,183 +231,165 @@ public enum RtiXmlGenerator {
         let ytdErNiAfter = input.ytdErNiPence + result.employerNiPence
         let totalNiInPd = result.employeeNiPence + result.employerNiPence
         let totalNiYtd = ytdEeNiAfter + ytdErNiAfter
-        let periodStr = String(input.periodNumber)
 
-        var out = ""
-        out.reserveCapacity(4096)
+        var o = XmlBuffer(capacity: 4096)
 
-        out += "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        out += "<!-- \(TaxYear2026.previewVendorNote): Preview only — awaiting HMRC 4-digit Vendor ID and ETS certification -->\n"
-        out += "<GovTalkMessage xmlns=\"\(escapeAttr(TaxYear2026.govTalkNamespace))\">\n"
+        o.raw("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- ")
+        o.string(TaxYear2026.previewVendorNote)
+        o.raw(": Preview only — awaiting HMRC 4-digit Vendor ID and ETS certification -->\n<GovTalkMessage xmlns=\"")
+        o.appendEscaped(TaxYear2026.govTalkNamespace, attribute: true)
+        o.raw("\">\n")
 
-        out += "  <EnvelopeVersion>2.0</EnvelopeVersion>\n"
-        out += "  <Header>\n"
-        out += "    <MessageDetails>\n"
-        out += textElem("      ", "Class", "HMRC-PAYE-RTI-FPS")
-        out += textElem("      ", "Qualifier", "request")
-        out += textElem("      ", "Function", "submit")
-        out += textElem("      ", "CorrelationID", "")
-        out += textElem("      ", "Transformation", "XML")
-        out += textElem("      ", "GatewayTest", "1")
-        out += "    </MessageDetails>\n"
-        out += "    <SenderDetails>\n"
-        out += "      <!-- Credentials intentionally omitted in preview mode -->\n"
-        out += "    </SenderDetails>\n"
-        out += "  </Header>\n"
+        o.raw("""
+          <EnvelopeVersion>2.0</EnvelopeVersion>
+          <Header>
+            <MessageDetails>
+              <Class>HMRC-PAYE-RTI-FPS</Class>
+              <Qualifier>request</Qualifier>
+              <Function>submit</Function>
+              <CorrelationID></CorrelationID>
+              <Transformation>XML</Transformation>
+              <GatewayTest>1</GatewayTest>
+            </MessageDetails>
+            <SenderDetails>
+              <!-- Credentials intentionally omitted in preview mode -->
+            </SenderDetails>
+          </Header>
+          <GovTalkDetails>
+            <Keys>
+              <Key Type="TaxOfficeNumber">
+        """)
+        // (the multi-line literal above ends mid-element; the value follows)
+        o.appendEscaped(employer.taxOfficeNumber, attribute: false)
+        o.raw("</Key>\n      <Key Type=\"TaxOfficeReference\">")
+        o.appendEscaped(employer.taxOfficeReference, attribute: false)
+        o.raw("</Key>\n    </Keys>\n    <TargetDetails>\n      <Organisation>HMRC</Organisation>\n    </TargetDetails>\n    <ChannelRouting>\n      <Channel>\n")
+        o.text("        <URI>", TaxYear2026.previewVendorID, "</URI>\n")
+        o.text("        <Product>", TaxYear2026.previewProductName, "</Product>\n")
+        o.text("        <Version>", TaxYear2026.previewProductVersion, "</Version>\n")
+        o.raw("      </Channel>\n")
+        o.text("      <VendorID>", TaxYear2026.previewVendorID, "</VendorID>\n")
+        o.raw("    </ChannelRouting>\n  </GovTalkDetails>\n  <Body>\n    <IRenvelope xmlns=\"")
+        o.appendEscaped(TaxYear2026.fpsNamespace, attribute: true)
+        o.raw("\">\n      <IRheader>\n        <Keys>\n          <Key Type=\"TaxOfficeNumber\">")
+        o.appendEscaped(employer.taxOfficeNumber, attribute: false)
+        o.raw("</Key>\n          <Key Type=\"TaxOfficeReference\">")
+        o.appendEscaped(employer.taxOfficeReference, attribute: false)
+        o.raw("</Key>\n        </Keys>\n")
+        o.text("        <PeriodEnd>", employer.periodEndDate, "</PeriodEnd>\n")
+        o.raw("        <DefaultCurrency>GBP</DefaultCurrency>\n        <Manifest>\n          <Contains>\n            <Reference>\n")
+        o.text("              <Namespace>", TaxYear2026.fpsNamespace, "</Namespace>\n")
+        o.text("              <SchemaVersion>", TaxYear2026.fpsSchemaVersion, "</SchemaVersion>\n")
+        o.raw("              <TopElementName>FullPaymentSubmission</TopElementName>\n            </Reference>\n          </Contains>\n        </Manifest>\n")
+        o.raw("        <IRmark Type=\"generic\">PREVIEW-IRMARK-NOT-SUBMITTED</IRmark>\n        <Sender>Employer</Sender>\n      </IRheader>\n")
 
-        out += "  <GovTalkDetails>\n"
-        out += "    <Keys>\n"
-        out += attrTextElem("      ", "Key", attrName: "Type", attrValue: "TaxOfficeNumber", employer.taxOfficeNumber)
-        out += attrTextElem("      ", "Key", attrName: "Type", attrValue: "TaxOfficeReference", employer.taxOfficeReference)
-        out += "    </Keys>\n"
-        out += "    <TargetDetails>\n"
-        out += textElem("      ", "Organisation", "HMRC")
-        out += "    </TargetDetails>\n"
-        out += "    <ChannelRouting>\n"
-        out += "      <Channel>\n"
-        out += textElem("        ", "URI", TaxYear2026.previewVendorID)
-        out += textElem("        ", "Product", TaxYear2026.previewProductName)
-        out += textElem("        ", "Version", TaxYear2026.previewProductVersion)
-        out += "      </Channel>\n"
-        out += textElem("      ", "VendorID", TaxYear2026.previewVendorID)
-        out += "    </ChannelRouting>\n"
-        out += "  </GovTalkDetails>\n"
+        o.raw("      <FullPaymentSubmission>\n        <EmpRefs>\n")
+        o.text("          <OfficeNo>", employer.taxOfficeNumber, "</OfficeNo>\n")
+        o.text("          <PayeRef>", employer.taxOfficeReference, "</PayeRef>\n")
+        o.text("          <AORef>", employer.accountsOfficeRef, "</AORef>\n")
+        o.raw("        </EmpRefs>\n")
+        o.text("        <RelatedTaxYear>", TaxYear2026.rtiCode, "</RelatedTaxYear>\n")
 
-        out += "  <Body>\n"
-        out += "    <IRenvelope xmlns=\"\(escapeAttr(TaxYear2026.fpsNamespace))\">\n"
-
-        out += "      <IRheader>\n"
-        out += "        <Keys>\n"
-        out += attrTextElem("          ", "Key", attrName: "Type", attrValue: "TaxOfficeNumber", employer.taxOfficeNumber)
-        out += attrTextElem("          ", "Key", attrName: "Type", attrValue: "TaxOfficeReference", employer.taxOfficeReference)
-        out += "        </Keys>\n"
-        out += textElem("        ", "PeriodEnd", employer.periodEndDate)
-        out += textElem("        ", "DefaultCurrency", "GBP")
-        out += "        <Manifest>\n"
-        out += "          <Contains>\n"
-        out += "            <Reference>\n"
-        out += textElem("              ", "Namespace", TaxYear2026.fpsNamespace)
-        out += textElem("              ", "SchemaVersion", TaxYear2026.fpsSchemaVersion)
-        out += textElem("              ", "TopElementName", "FullPaymentSubmission")
-        out += "            </Reference>\n"
-        out += "          </Contains>\n"
-        out += "        </Manifest>\n"
-        out += attrTextElem("        ", "IRmark", attrName: "Type", attrValue: "generic", "PREVIEW-IRMARK-NOT-SUBMITTED")
-        out += textElem("        ", "Sender", "Employer")
-        out += "      </IRheader>\n"
-
-        out += "      <FullPaymentSubmission>\n"
-        out += "        <EmpRefs>\n"
-        out += textElem("          ", "OfficeNo", employer.taxOfficeNumber)
-        out += textElem("          ", "PayeRef", employer.taxOfficeReference)
-        out += textElem("          ", "AORef", employer.accountsOfficeRef)
-        out += "        </EmpRefs>\n"
-        out += textElem("        ", "RelatedTaxYear", TaxYear2026.rtiCode)
-
-        out += "        <Employee>\n"
-        out += "          <EmployeeDetails>\n"
+        o.raw("        <Employee>\n          <EmployeeDetails>\n")
         if !employee.nino.isEmpty {
-            out += textElem("            ", "NINO", employee.nino)
+            o.text("            <NINO>", employee.nino, "</NINO>\n")
         }
-        out += "            <Name>\n"
+        o.raw("            <Name>\n")
         if !employee.title.isEmpty {
-            out += textElem("              ", "Ttl", employee.title)
+            o.text("              <Ttl>", employee.title, "</Ttl>\n")
         }
-        out += textElem("              ", "Fore", employee.forename)
-        out += textElem("              ", "Sur", employee.surname)
-        out += "            </Name>\n"
+        o.text("              <Fore>", employee.forename, "</Fore>\n")
+        o.text("              <Sur>", employee.surname, "</Sur>\n")
+        o.raw("            </Name>\n")
         if !employee.dob.isEmpty {
-            out += textElem("            ", "BirthDate", employee.dob)
+            o.text("            <BirthDate>", employee.dob, "</BirthDate>\n")
         }
         if !employee.gender.isEmpty {
-            out += textElem("            ", "Gender", employee.gender)
+            o.text("            <Gender>", employee.gender, "</Gender>\n")
         }
-        out += "          </EmployeeDetails>\n"
+        o.raw("          </EmployeeDetails>\n          <Employment>\n")
+        o.text("            <PayId>", employee.payrollId, "</PayId>\n")
 
-        out += "          <Employment>\n"
-        out += textElem("            ", "PayId", employee.payrollId)
-
-        out += "            <FiguresToDate>\n"
-        out += textElem("              ", "TaxablePay", MoneyFormat.rtiDecimal(ytdTaxableAfter))
-        out += textElem("              ", "TotalTax", MoneyFormat.rtiDecimal(ytdTaxAfter))
+        o.raw("            <FiguresToDate>\n")
+        o.money("              <TaxablePay>", ytdTaxableAfter, "</TaxablePay>\n")
+        o.money("              <TotalTax>", ytdTaxAfter, "</TotalTax>\n")
         if result.studentLoanPence > 0 {
-            out += textElem("              ", "StudentLoansTD", MoneyFormat.rtiDecimal(result.studentLoanPence))
+            o.money("              <StudentLoansTD>", result.studentLoanPence, "</StudentLoansTD>\n")
         }
         if result.postgradLoanPence > 0 {
-            out += textElem("              ", "PostgradLoansTD", MoneyFormat.rtiDecimal(result.postgradLoanPence))
+            o.money("              <PostgradLoansTD>", result.postgradLoanPence, "</PostgradLoansTD>\n")
         }
         switch input.pensionScheme {
         case .netPay:
-            out += textElem("              ", "EmpeePenContribnsPaidYTD", MoneyFormat.rtiDecimal(result.pensionEeGrossPence))
+            o.money("              <EmpeePenContribnsPaidYTD>", result.pensionEeGrossPence, "</EmpeePenContribnsPaidYTD>\n")
         case .reliefAtSource:
-            out += textElem("              ", "EmpeePenContribnsNotPaidYTD", MoneyFormat.rtiDecimal(result.pensionEeCashPence))
+            o.money("              <EmpeePenContribnsNotPaidYTD>", result.pensionEeCashPence, "</EmpeePenContribnsNotPaidYTD>\n")
         case .none:
             break
         }
-        out += "            </FiguresToDate>\n"
-
-        out += "            <Payment>\n"
-        out += textElem("              ", "PayFreq", input.frequency.rtiCode)
-        out += textElem("              ", "PmtDate", employee.paymentDate)
+        o.raw("            </FiguresToDate>\n            <Payment>\n")
+        o.text("              <PayFreq>", input.frequency.rtiCode, "</PayFreq>\n")
+        o.text("              <PmtDate>", employee.paymentDate, "</PmtDate>\n")
         switch input.frequency {
         case .monthly:
-            out += textElem("              ", "MonthNo", periodStr)
+            o.raw("              <MonthNo>")
+            o.appendInt(input.periodNumber)
+            o.raw("</MonthNo>\n")
         case .weekly:
-            out += textElem("              ", "WeekNo", periodStr)
+            o.raw("              <WeekNo>")
+            o.appendInt(input.periodNumber)
+            o.raw("</WeekNo>\n")
         }
-        out += textElem("              ", "PeriodsCovered", "1")
-        out += textElem("              ", "HoursWorked", employee.hoursWorked)
+        o.raw("              <PeriodsCovered>1</PeriodsCovered>\n")
+        o.text("              <HoursWorked>", employee.hoursWorked, "</HoursWorked>\n")
         if input.w1m1 {
-            out += attrTextElem("              ", "TaxCode", attrName: "BasisNonCumulative", attrValue: "yes", input.taxCode)
+            o.text("              <TaxCode BasisNonCumulative=\"yes\">", input.taxCode, "</TaxCode>\n")
         } else {
-            out += textElem("              ", "TaxCode", input.taxCode)
+            o.text("              <TaxCode>", input.taxCode, "</TaxCode>\n")
         }
-        out += textElem("              ", "TaxablePay", MoneyFormat.rtiDecimal(result.taxablePayPence))
-        out += textElem("              ", "TaxDeductedOrRefunded", MoneyFormat.rtiDecimal(result.payeTaxPence))
+        o.money("              <TaxablePay>", result.taxablePayPence, "</TaxablePay>\n")
+        o.money("              <TaxDeductedOrRefunded>", result.payeTaxPence, "</TaxDeductedOrRefunded>\n")
         if result.studentLoanPence > 0 {
-            let planCode = input.studentLoan.rtiCode ?? "01"
-            out += attrTextElem(
-                "              ",
-                "StudentLoanRecovered",
-                attrName: "PlanType",
-                attrValue: planCode,
-                MoneyFormat.rtiDecimal(result.studentLoanPence)
-            )
+            o.raw("              <StudentLoanRecovered PlanType=\"")
+            o.appendEscaped(input.studentLoan.rtiCode ?? "01", attribute: true)
+            o.raw("\">")
+            o.appendPence(result.studentLoanPence)
+            o.raw("</StudentLoanRecovered>\n")
         }
         if result.postgradLoanPence > 0 {
-            out += textElem("              ", "PostgradLoanRecovered", MoneyFormat.rtiDecimal(result.postgradLoanPence))
+            o.money("              <PostgradLoanRecovered>", result.postgradLoanPence, "</PostgradLoanRecovered>\n")
         }
         switch input.pensionScheme {
         case .netPay:
-            out += textElem("              ", "EmpeePenContribnsPaid", MoneyFormat.rtiDecimal(result.pensionEeGrossPence))
+            o.money("              <EmpeePenContribnsPaid>", result.pensionEeGrossPence, "</EmpeePenContribnsPaid>\n")
         case .reliefAtSource:
-            out += textElem("              ", "EmpeePenContribnsNotPaid", MoneyFormat.rtiDecimal(result.pensionEeCashPence))
+            o.money("              <EmpeePenContribnsNotPaid>", result.pensionEeCashPence, "</EmpeePenContribnsNotPaid>\n")
         case .none:
             break
         }
-        out += "            </Payment>\n"
+        o.raw("            </Payment>\n            <NIlettersAndValues>\n")
+        o.text("              <NIletter>", input.niCategory.letter, "</NIletter>\n")
+        o.money("              <GrossEarningsForNICsInPd>", result.grossPayPence, "</GrossEarningsForNICsInPd>\n")
+        o.money("              <GrossEarningsForNICsYTD>", ytdNiPayAfter, "</GrossEarningsForNICsYTD>\n")
+        o.money("              <AtLELYTD>", result.niAtLelPence, "</AtLELYTD>\n")
+        o.money("              <LELtoPTYTD>", result.niLelToPtPence, "</LELtoPTYTD>\n")
+        o.money("              <PTtoUELYTD>", result.niPtToUelPence, "</PTtoUELYTD>\n")
+        o.money("              <TotalEmpNICInPd>", totalNiInPd, "</TotalEmpNICInPd>\n")
+        o.money("              <TotalEmpNICYTD>", totalNiYtd, "</TotalEmpNICYTD>\n")
+        o.money("              <EmpeeContribnsInPd>", result.employeeNiPence, "</EmpeeContribnsInPd>\n")
+        o.money("              <EmpeeContribnsYTD>", ytdEeNiAfter, "</EmpeeContribnsYTD>\n")
+        o.raw("""
+                    </NIlettersAndValues>
+                  </Employment>
+                </Employee>
+              </FullPaymentSubmission>
+            </IRenvelope>
+          </Body>
+        </GovTalkMessage>
 
-        out += "            <NIlettersAndValues>\n"
-        out += textElem("              ", "NIletter", input.niCategory.letter)
-        out += textElem("              ", "GrossEarningsForNICsInPd", MoneyFormat.rtiDecimal(result.grossPayPence))
-        out += textElem("              ", "GrossEarningsForNICsYTD", MoneyFormat.rtiDecimal(ytdNiPayAfter))
-        out += textElem("              ", "AtLELYTD", MoneyFormat.rtiDecimal(result.niAtLelPence))
-        out += textElem("              ", "LELtoPTYTD", MoneyFormat.rtiDecimal(result.niLelToPtPence))
-        out += textElem("              ", "PTtoUELYTD", MoneyFormat.rtiDecimal(result.niPtToUelPence))
-        out += textElem("              ", "TotalEmpNICInPd", MoneyFormat.rtiDecimal(totalNiInPd))
-        out += textElem("              ", "TotalEmpNICYTD", MoneyFormat.rtiDecimal(totalNiYtd))
-        out += textElem("              ", "EmpeeContribnsInPd", MoneyFormat.rtiDecimal(result.employeeNiPence))
-        out += textElem("              ", "EmpeeContribnsYTD", MoneyFormat.rtiDecimal(ytdEeNiAfter))
-        out += "            </NIlettersAndValues>\n"
+        """)
 
-        out += "          </Employment>\n"
-        out += "        </Employee>\n"
-        out += "      </FullPaymentSubmission>\n"
-        out += "    </IRenvelope>\n"
-        out += "  </Body>\n"
-        out += "</GovTalkMessage>\n"
-
-        return out
+        return o.makeString()
     }
 
     /// Validate that generated XML parses cleanly with Foundation's `XMLParser`.

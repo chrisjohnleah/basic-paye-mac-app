@@ -440,7 +440,141 @@ public enum PayrollEngine {
         return acc
     }
 
+    private enum FastTaxCodeParse {
+        case parsed(TaxCode)
+        case invalid
+        case needsUnicodePath
+    }
+
+    /// Zero-allocation ASCII tax-code parser working directly on UTF-8 bytes (mirrors the Unicode path exactly).
+    /// Anything outside plain ASCII (or containing CR, which forms a grapheme with LF) defers to the Unicode path.
+    private static func parseTaxCodeASCII(_ buf: UnsafeBufferPointer<UInt8>, w1m1: Bool) -> FastTaxCodeParse {
+        @inline(__always) func isWS(_ b: UInt8) -> Bool { b == 32 || (b >= 9 && b <= 13) }
+        @inline(__always) func up(_ b: UInt8) -> UInt8 { (b >= 97 && b <= 122) ? b &- 32 : b }
+
+        for b in buf where b >= 0x80 || b == 13 { return .needsUnicodePath }
+
+        var lo = 0
+        var hi = buf.count
+        while lo < hi && isWS(buf[lo]) { lo += 1 }
+        while hi > lo && isWS(buf[hi - 1]) { hi -= 1 }
+        if lo == hi { return .invalid }
+
+        @inline(__always) func ch(_ i: Int) -> UInt8 { up(buf[i]) }
+        @inline(__always) func trimWS() {
+            while lo < hi && isWS(buf[lo]) { lo += 1 }
+            while hi > lo && isWS(buf[hi - 1]) { hi -= 1 }
+        }
+
+        var basisW1M1 = w1m1
+        let n = hi - lo
+        if n >= 3, ch(hi - 3) == 32, ch(hi - 2) == 87 || ch(hi - 2) == 77, ch(hi - 1) == 49 {
+            basisW1M1 = true
+            hi -= 3
+            trimWS()
+        } else if n >= 2, ch(hi - 2) == 87 || ch(hi - 2) == 77, ch(hi - 1) == 49 {
+            basisW1M1 = true
+            hi -= 2
+            trimWS()
+        } else if n >= 2, ch(hi - 2) == 32, ch(hi - 1) == 88 {
+            basisW1M1 = true
+            hi -= 2
+            trimWS()
+        } else if n > 2, ch(hi - 1) == 88 {
+            basisW1M1 = true
+            hi -= 1
+            trimWS()
+        }
+
+        if lo == hi { return .invalid }
+
+        // "NT"
+        if hi - lo == 2, ch(lo) == 78, ch(lo + 1) == 84 {
+            return .parsed(TaxCode(region: .rUK, kind: .noTax, w1m1: basisW1M1))
+        }
+
+        var region = TaxRegion.rUK
+        var cLo = lo
+        if ch(lo) == 83 {
+            region = .scotland
+            cLo += 1
+        } else if ch(lo) == 67 {
+            region = .wales
+            cLo += 1
+        }
+        if cLo == hi { return .invalid }
+        let len = hi - cLo
+
+        if len == 2 {
+            let a = ch(cLo)
+            let b = ch(cLo + 1)
+            if a == 66, b == 82 { // BR
+                return .parsed(TaxCode(region: region, kind: .flatRate(20), w1m1: basisW1M1))
+            }
+            if a == 48, b == 84 { // 0T
+                return .parsed(TaxCode(region: region, kind: .zeroAllowance, w1m1: basisW1M1))
+            }
+            if a == 68 { // D0..D3
+                switch b {
+                case 48:
+                    return .parsed(TaxCode(region: region, kind: .flatRate(region == .scotland ? 21 : 40), w1m1: basisW1M1))
+                case 49:
+                    return .parsed(TaxCode(region: region, kind: .flatRate(region == .scotland ? 42 : 45), w1m1: basisW1M1))
+                case 50:
+                    guard region == .scotland else { return .invalid }
+                    return .parsed(TaxCode(region: region, kind: .flatRate(45), w1m1: basisW1M1))
+                case 51:
+                    guard region == .scotland else { return .invalid }
+                    return .parsed(TaxCode(region: region, kind: .flatRate(48), w1m1: basisW1M1))
+                default:
+                    break
+                }
+            }
+        }
+
+        @inline(__always) func digits(_ from: Int, _ to: Int) -> Int64? {
+            guard from < to else { return nil }
+            var acc: Int64 = 0
+            var i = from
+            while i < to {
+                let b = buf[i]
+                guard b >= 48 && b <= 57 else { return nil }
+                acc = acc * 10 + Int64(b - 48)
+                if acc > 999_999 { return nil }
+                i += 1
+            }
+            return acc
+        }
+
+        let first = ch(cLo)
+        if first == 75 { // K
+            guard let num = digits(cLo + 1, hi) else { return .invalid }
+            return .parsed(TaxCode(region: region, kind: .kCode(num), w1m1: basisW1M1))
+        }
+
+        let last = ch(hi - 1)
+        if last == 76 || last == 77 || last == 78 || last == 84 { // L M N T
+            guard let num = digits(cLo, hi - 1) else { return .invalid }
+            if num == 0 && last == 84 {
+                return .parsed(TaxCode(region: region, kind: .zeroAllowance, w1m1: basisW1M1))
+            }
+            return .parsed(TaxCode(region: region, kind: .standardAllowance(num), w1m1: basisW1M1))
+        }
+
+        return .invalid
+    }
+
     public static func parseTaxCode(_ raw: String, w1m1: Bool) throws -> TaxCode {
+        var scratch = raw
+        let fast = scratch.withUTF8 { parseTaxCodeASCII($0, w1m1: w1m1) }
+        switch fast {
+        case .parsed(let code): return code
+        case .invalid: throw CalcError.invalidTaxCode(raw)
+        case .needsUnicodePath: return try parseTaxCodeUnicode(raw, w1m1: w1m1)
+        }
+    }
+
+    private static func parseTaxCodeUnicode(_ raw: String, w1m1: Bool) throws -> TaxCode {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !trimmed.isEmpty else { throw CalcError.invalidTaxCode(raw) }
 
@@ -532,23 +666,31 @@ public enum PayrollEngine {
         periodsPerYear: Int64
     ) -> Int64 {
         guard taxableXN > 0 else { return 0 }
-        let bands = Rates2026.taxBands(for: region)
-        var scaledTax: Int64 = 0
-        for band in bands {
-            let loScaled = band.lowerPence * period
-            if taxableXN <= loScaled { break }
-            let sliceXN: Int64
-            if band.upperPence < 0 {
-                sliceXN = taxableXN - loScaled
-            } else {
-                let hiScaled = band.upperPence * period
-                sliceXN = min(taxableXN, hiScaled) - loScaled
-            }
-            if sliceXN > 0 {
-                scaledTax += sliceXN * band.ratePct
-            }
+        var acc: Int64 = 0
+        // Inline, allocation-free banding (constants mirror `Rates2026.taxBands(for:)`). Short-circuit == `break`.
+        switch region {
+        case .scotland:
+            _ = band(0, 282_700, 19, taxableXN, period, &acc)
+                && band(282_700, 1_492_100, 20, taxableXN, period, &acc)
+                && band(1_492_100, 3_109_200, 21, taxableXN, period, &acc)
+                && band(3_109_200, 6_243_000, 42, taxableXN, period, &acc)
+                && band(6_243_000, 12_514_000, 45, taxableXN, period, &acc)
+                && band(12_514_000, -1, 48, taxableXN, period, &acc)
+        case .rUK, .wales:
+            _ = band(0, 3_770_000, 20, taxableXN, period, &acc)
+                && band(3_770_000, 12_514_000, 40, taxableXN, period, &acc)
+                && band(12_514_000, -1, 45, taxableXN, period, &acc)
         }
-        return scaledTax / (100 * periodsPerYear)
+        return acc / (100 * periodsPerYear)
+    }
+
+    @inline(__always)
+    private static func band(_ lower: Int64, _ upper: Int64, _ ratePct: Int64, _ taxableXN: Int64, _ period: Int64, _ acc: inout Int64) -> Bool {
+        let loScaled = lower * period
+        if taxableXN <= loScaled { return false }
+        let slice: Int64 = upper < 0 ? taxableXN - loScaled : min(taxableXN, upper * period) - loScaled
+        if slice > 0 { acc += slice * ratePct }
+        return true
     }
 
     public static func calculatePaye(
@@ -811,7 +953,11 @@ public enum PayrollEngine {
 
     public static func calculatePayslip(_ input: PayslipInput) throws -> PayslipResult {
         let code = try parseTaxCode(input.taxCode, w1m1: input.w1m1)
+        return try calculatePayslip(input, parsedCode: code)
+    }
 
+    /// Fast path: tax code already parsed (batch payroll runs parse each employee's code once, then reuse it every period).
+    public static func calculatePayslip(_ input: PayslipInput, parsedCode code: TaxCode) throws -> PayslipResult {
         let pension = calculatePension(
             scheme: input.pensionScheme,
             basis: input.pensionBasis,
@@ -902,33 +1048,62 @@ public enum MoneyFormat {
     /// Format exact integer pence as British Sterling (`350_000 -> "£3,500.00"`).
     public static func gbp(_ pence: Int64) -> String {
         let neg = pence < 0
-        let absVal: UInt64 = pence == Int64.min ? UInt64(Int64.max) + 1 : UInt64(abs(pence))
+        let absVal: UInt64 = pence.magnitude
         let pounds = absVal / 100
-        let rem = absVal % 100
+        let rem = UInt8(truncatingIfNeeded: absVal % 100)
 
-        let rawPounds = String(pounds)
-        var formattedPounds = ""
-        formattedPounds.reserveCapacity(rawPounds.count + rawPounds.count / 3)
-        let n = rawPounds.count
-        for (idx, ch) in rawPounds.enumerated() {
-            if idx > 0 && (n - idx) % 3 == 0 {
-                formattedPounds.append(",")
+        var nd = 1
+        var t = pounds
+        while t >= 10 { t /= 10; nd += 1 }
+        let total = (neg ? 1 : 0) + 2 + nd + (nd - 1) / 3 + 3
+
+        return String(unsafeUninitializedCapacity: total) { buf in
+            var i = total - 1
+            buf[i] = 48 &+ rem % 10; i -= 1
+            buf[i] = 48 &+ rem / 10; i -= 1
+            buf[i] = 46; i -= 1
+            var p = pounds
+            var group = 0
+            for _ in 0..<nd {
+                if group == 3 { buf[i] = 44; i -= 1; group = 0 }
+                buf[i] = 48 &+ UInt8(truncatingIfNeeded: p % 10)
+                p /= 10
+                i -= 1
+                group += 1
             }
-            formattedPounds.append(ch)
+            buf[i - 1] = 0xC2 // UTF-8 for "£" (U+00A3)
+            buf[i] = 0xA3
+            if neg { buf[0] = 45 }
+            return total
         }
-
-        let remStr = rem < 10 ? "0\(rem)" : "\(rem)"
-        return "\(neg ? "-" : "")£\(formattedPounds).\(remStr)"
     }
 
     /// Format exact integer pence as plain 2-decimal string for RTI XML (`350_000 -> "3500.00"`).
     public static func rtiDecimal(_ pence: Int64) -> String {
         let neg = pence < 0
-        let absVal: UInt64 = pence == Int64.min ? UInt64(Int64.max) + 1 : UInt64(abs(pence))
+        let absVal: UInt64 = pence.magnitude
         let pounds = absVal / 100
-        let rem = absVal % 100
-        let remStr = rem < 10 ? "0\(rem)" : "\(rem)"
-        return "\(neg ? "-" : "")\(pounds).\(remStr)"
+        let rem = UInt8(truncatingIfNeeded: absVal % 100)
+
+        var nd = 1
+        var t = pounds
+        while t >= 10 { t /= 10; nd += 1 }
+        let total = (neg ? 1 : 0) + nd + 3
+
+        return String(unsafeUninitializedCapacity: total) { buf in
+            var i = total - 1
+            buf[i] = 48 &+ rem % 10; i -= 1
+            buf[i] = 48 &+ rem / 10; i -= 1
+            buf[i] = 46; i -= 1
+            var p = pounds
+            for _ in 0..<nd {
+                buf[i] = 48 &+ UInt8(truncatingIfNeeded: p % 10)
+                p /= 10
+                i -= 1
+            }
+            if neg { buf[0] = 45 }
+            return total
+        }
     }
 
     /// Format basis points as a percentage string (`500 -> "5.0%"`, `185 -> "1.85%"`).

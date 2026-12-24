@@ -210,7 +210,7 @@ final class PayrollAppState: ObservableObject {
         didSet {
             guard !isHydrating, companyProfile != oldValue else { return }
             employer = companyProfile.toFpsEmployerInfo()
-            try? store.saveProfile(companyProfile)
+            scheduleProfileSave()
         }
     }
     @Published var companyLogoImage: NSImage?
@@ -306,6 +306,53 @@ final class PayrollAppState: ObservableObject {
 
     private var toastDismissTask: Task<Void, Never>?
 
+    /// Non-published memo for the RTI XML tab (owned here so SwiftUI body re-evaluations never re-tokenise).
+    let xmlRenderCache = XmlRenderCache()
+
+    // Debounced disk writes: keystrokes never block on JSON encode + atomic file write.
+    private var profileSaveTask: Task<Void, Never>?
+    private var sessionSaveTask: Task<Void, Never>?
+    private var pendingProfileSave = false
+    private var pendingSessionSave = false
+    private var terminationObserver: NSObjectProtocol?
+
+    private func scheduleProfileSave() {
+        pendingProfileSave = true
+        profileSaveTask?.cancel()
+        profileSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            self.flushPendingSaves()
+        }
+    }
+
+    private func scheduleSessionSave() {
+        pendingSessionSave = true
+        sessionSaveTask?.cancel()
+        sessionSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            self.flushPendingSaves()
+        }
+    }
+
+    /// Writes any debounced edits immediately (also called on app termination so nothing is lost).
+    func flushPendingSaves() {
+        if pendingProfileSave {
+            pendingProfileSave = false
+            try? store.saveProfile(companyProfile)
+        }
+        if pendingSessionSave {
+            pendingSessionSave = false
+            let session = SessionSnapshot(
+                lastPayDate: employee.paymentDate,
+                lastPeriodNumber: periodNumber,
+                lastSelectedEmployeeId: loadedSavedEmployeeId
+            )
+            try? store.saveSession(session)
+        }
+    }
+
     init(store: CompanyProfileStore = CompanyProfileStore()) {
         self.store = store
         let loadedProfile = store.loadProfile()
@@ -329,15 +376,18 @@ final class PayrollAppState: ObservableObject {
             self.periodNumber = max(1, min(session.lastPeriodNumber, maxPeriod))
         }
         self.isHydrating = false
+
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushPendingSaves() }
+        }
     }
 
     private func persistSessionSnapshot() {
-        let session = SessionSnapshot(
-            lastPayDate: employee.paymentDate,
-            lastPeriodNumber: periodNumber,
-            lastSelectedEmployeeId: loadedSavedEmployeeId
-        )
-        try? store.saveSession(session)
+        scheduleSessionSave()
     }
 
     private func applySavedEmployee(_ emp: SavedEmployee, paymentDate: String) {
@@ -3084,16 +3134,57 @@ private struct PaperRow: View {
 
 // MARK: - 4. RTI FPS XML View (Syntax-Tinted Editor + Line Gutter + Status Strip)
 
+/// Memoises the tokenised/attributed XML (plus gutter numbers and well-formedness) by `(xml, colorScheme)`.
+/// Scrolling, hovering, selection and unrelated state changes re-evaluate `body` but never re-tokenise.
+@MainActor
+final class XmlRenderCache {
+    struct Rendered {
+        let lineNumbers: String
+        let highlighted: AttributedString
+        let isWellFormed: Bool
+    }
+
+    private var cachedXml: String?
+    private var cachedScheme: ColorScheme?
+    private var cached: Rendered?
+
+    func render(_ xml: String, colorScheme: ColorScheme) -> Rendered {
+        if let cached, cachedScheme == colorScheme, cachedXml == xml { return cached }
+
+        var lines = 1
+        for b in xml.utf8 where b == 10 { lines += 1 }
+        if xml.utf8.last == 10 { lines -= 1 }
+        lines = max(1, lines)
+        var numbers = ""
+        numbers.reserveCapacity(lines * 4)
+        for n in 1...lines {
+            if n > 1 { numbers.append("\n") }
+            numbers.append(String(n))
+        }
+
+        let rendered = Rendered(
+            lineNumbers: numbers,
+            highlighted: XmlSyntaxHighlighter.highlight(xml, colorScheme: colorScheme),
+            isWellFormed: RtiXmlGenerator.validateWellFormed(xml)
+        )
+        cachedXml = xml
+        cachedScheme = colorScheme
+        cached = rendered
+        return rendered
+    }
+}
+
 struct RtiXmlWorkspaceView: View {
     @ObservedObject var state: PayrollAppState
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let xml = state.generatedFpsXml
-        let lineCount = max(1, xml.split(separator: "\n", omittingEmptySubsequences: false).count - (xml.hasSuffix("\n") ? 1 : 0))
-        let lineNumbers = (1...lineCount).map(String.init).joined(separator: "\n")
-        let highlighted = XmlSyntaxHighlighter.highlight(xml, colorScheme: colorScheme)
-        let isWellFormed = RtiXmlGenerator.validateWellFormed(xml)
+        // Only this tab ever builds the XML: `RootContentView` instantiates this view solely when
+        // `selectedSection == .rtiXml`, and the result is cached by input signature.
+        let rendered = state.xmlRenderCache.render(state.generatedFpsXml, colorScheme: colorScheme)
+        let lineNumbers = rendered.lineNumbers
+        let highlighted = rendered.highlighted
+        let isWellFormed = rendered.isWellFormed
 
         ScrollView([.vertical, .horizontal]) {
             HStack(alignment: .top, spacing: 0) {
@@ -3175,142 +3266,247 @@ struct RtiXmlWorkspaceView: View {
     }
 }
 
-private enum XmlSyntaxHighlighter {
+enum XmlSyntaxHighlighter {
+    /// Pre-built attribute containers (colour/font objects are created once per colour scheme, never per token).
+    private struct Palette: @unchecked Sendable {
+        let punct: AttributeContainer
+        let tag: AttributeContainer
+        let attr: AttributeContainer
+        let string: AttributeContainer
+        let comment: AttributeContainer
+        let primary: AttributeContainer
+        let primaryMedium: AttributeContainer
+
+        init(dark: Bool) {
+            func fg(_ color: Color) -> AttributeContainer {
+                var c = AttributeContainer()
+                c.foregroundColor = color
+                return c
+            }
+            let tagColor: Color = dark ? Color(red: 0.56, green: 0.67, blue: 0.98) : Color(red: 0.16, green: 0.27, blue: 0.64)
+            let attrColor: Color = dark ? Color(red: 0.42, green: 0.80, blue: 0.78) : Color(red: 0.07, green: 0.46, blue: 0.48)
+            let stringColor: Color = dark ? Color(red: 0.92, green: 0.66, blue: 0.44) : Color(red: 0.68, green: 0.34, blue: 0.08)
+            let commentColor: Color = dark ? Color(white: 0.56) : Color(white: 0.48)
+
+            punct = fg(.secondary)
+            tag = fg(tagColor)
+            attr = fg(attrColor)
+            string = fg(stringColor)
+            var cm = fg(commentColor)
+            cm.font = .system(size: 12, design: .monospaced).italic()
+            comment = cm
+            primary = fg(.primary)
+            var pm = fg(.primary)
+            pm.font = .system(size: 12, weight: .medium, design: .monospaced)
+            primaryMedium = pm
+        }
+    }
+
+    private static let darkPalette = Palette(dark: true)
+    private static let lightPalette = Palette(dark: false)
+
+    @inline(__always)
+    private static func isWS(_ b: UInt8) -> Bool { b == 32 || (b >= 9 && b <= 13) }
+
+    private enum Style: UInt8 {
+        case punct, tag, attr, string, comment, primary, primaryMedium
+    }
+
+    private struct Span {
+        var scalars: Int
+        var style: Style
+    }
+
     static func highlight(_ xml: String, colorScheme: ColorScheme) -> AttributedString {
-        var result = AttributedString()
+        let palette = colorScheme == .dark ? darkPalette : lightPalette
+        var source = xml
+        let spans: [Span] = source.withUTF8 { buf in tokenize(buf) }
 
-        let tagColor: Color = colorScheme == .dark
-            ? Color(red: 0.56, green: 0.67, blue: 0.98)
-            : Color(red: 0.16, green: 0.27, blue: 0.64)
-        let attrColor: Color = colorScheme == .dark
-            ? Color(red: 0.42, green: 0.80, blue: 0.78)
-            : Color(red: 0.07, green: 0.46, blue: 0.48)
-        let stringColor: Color = colorScheme == .dark
-            ? Color(red: 0.92, green: 0.66, blue: 0.44)
-            : Color(red: 0.68, green: 0.34, blue: 0.08)
-        let punctColor: Color = .secondary
-        let commentColor: Color = colorScheme == .dark
-            ? Color(white: 0.56)
-            : Color(white: 0.48)
+        // One bulk string -> AttributedString, then a single attribute write per merged span.
+        var result = AttributedString(xml)
+        var idx = result.startIndex
+        let scalars = result.unicodeScalars
+        for span in spans {
+            let next = scalars.index(idx, offsetBy: span.scalars)
+            let range = idx..<next
+            switch span.style {
+            case .punct: result[range].mergeAttributes(palette.punct)
+            case .tag: result[range].mergeAttributes(palette.tag)
+            case .attr: result[range].mergeAttributes(palette.attr)
+            case .string: result[range].mergeAttributes(palette.string)
+            case .comment: result[range].mergeAttributes(palette.comment)
+            case .primary: result[range].mergeAttributes(palette.primary)
+            case .primaryMedium: result[range].mergeAttributes(palette.primaryMedium)
+            }
+            idx = next
+        }
+        return result
+    }
 
-        let chars = Array(xml)
-        let count = chars.count
+    /// Tokenises UTF-8 XML into style spans (counted in Unicode scalars). Adjacent spans with the same style are merged,
+    /// and whitespace-only runs adopt the previous span's style (invisible glyphs, so the rendering is identical but
+    /// the attributed string has ~40% fewer runs).
+    private static func tokenize(_ buf: UnsafeBufferPointer<UInt8>) -> [Span] {
+        var spans: [Span] = []
+        spans.reserveCapacity(buf.count / 12 + 8)
+        let n = buf.count
         var i = 0
 
-        func appendChunk(_ text: String, color: Color? = nil, weight: Font.Weight? = nil, italic: Bool = false) {
-            guard !text.isEmpty else { return }
-            var attr = AttributedString(text)
-            if let color {
-                attr.foregroundColor = color
+        @inline(__always)
+        func scalarCount(_ a: Int, _ b: Int) -> Int {
+            var c = 0
+            var k = a
+            while k < b {
+                if buf[k] & 0xC0 != 0x80 { c += 1 }
+                k += 1
             }
-            if italic {
-                attr.font = .system(size: 12, design: .monospaced).italic()
-            } else if let weight {
-                attr.font = .system(size: 12, weight: weight, design: .monospaced)
-            }
-            result.append(attr)
+            return c
         }
 
-        while i < count {
-            if chars[i] == "<" {
+        @inline(__always)
+        func push(_ a: Int, _ b: Int, _ style: Style) {
+            guard b > a else { return }
+            let c = scalarCount(a, b)
+            if let last = spans.last, last.style == style {
+                spans[spans.count - 1].scalars += c
+            } else {
+                spans.append(Span(scalars: c, style: style))
+            }
+        }
+
+        @inline(__always)
+        func pushWhitespace(_ a: Int, _ b: Int) {
+            push(a, b, spans.last?.style ?? .punct)
+        }
+
+        while i < n {
+            if buf[i] == 60 { // <
                 // Comment <!-- ... -->
-                if i + 3 < count && chars[i + 1] == "!" && chars[i + 2] == "-" && chars[i + 3] == "-" {
+                if i + 3 < n && buf[i + 1] == 33 && buf[i + 2] == 45 && buf[i + 3] == 45 {
                     let start = i
                     i += 4
-                    while i + 2 < count && !(chars[i] == "-" && chars[i + 1] == "-" && chars[i + 2] == ">") {
-                        i += 1
-                    }
-                    i = min(count, i + 3)
-                    appendChunk(String(chars[start..<i]), color: commentColor, italic: true)
+                    while i + 2 < n && !(buf[i] == 45 && buf[i + 1] == 45 && buf[i + 2] == 62) { i += 1 }
+                    i = min(n, i + 3)
+                    push(start, i, .comment)
                     continue
                 }
 
                 // Processing instruction <? ... ?>
-                if i + 1 < count && chars[i + 1] == "?" {
+                if i + 1 < n && buf[i + 1] == 63 {
                     let start = i
                     i += 2
-                    while i + 1 < count && !(chars[i] == "?" && chars[i + 1] == ">") {
-                        i += 1
-                    }
-                    i = min(count, i + 2)
-                    appendChunk(String(chars[start..<i]), color: punctColor)
+                    while i + 1 < n && !(buf[i] == 63 && buf[i + 1] == 62) { i += 1 }
+                    i = min(n, i + 2)
+                    push(start, i, .punct)
                     continue
                 }
 
                 // Opening or closing tag
-                if i + 1 < count && chars[i + 1] == "/" {
-                    appendChunk("</", color: punctColor)
+                if i + 1 < n && buf[i + 1] == 47 {
+                    push(i, i + 2, .punct)
                     i += 2
                 } else {
-                    appendChunk("<", color: punctColor)
+                    push(i, i + 1, .punct)
                     i += 1
                 }
 
                 // Tag name
                 let nameStart = i
-                while i < count && !chars[i].isWhitespace && chars[i] != ">" && chars[i] != "/" {
-                    i += 1
-                }
-                appendChunk(String(chars[nameStart..<i]), color: tagColor)
+                while i < n && !isWS(buf[i]) && buf[i] != 62 && buf[i] != 47 { i += 1 }
+                push(nameStart, i, .tag)
 
                 // Attributes until '>'
-                while i < count && chars[i] != ">" {
-                    if chars[i] == "/" && i + 1 < count && chars[i + 1] == ">" {
-                        appendChunk("/>", color: punctColor)
+                while i < n && buf[i] != 62 {
+                    let b = buf[i]
+                    if b == 47 && i + 1 < n && buf[i + 1] == 62 {
+                        push(i, i + 2, .punct)
                         i += 2
                         break
                     }
-                    if chars[i].isWhitespace {
+                    if isWS(b) {
                         let wsStart = i
-                        while i < count && chars[i].isWhitespace { i += 1 }
-                        appendChunk(String(chars[wsStart..<i]))
+                        while i < n && isWS(buf[i]) { i += 1 }
+                        pushWhitespace(wsStart, i)
                         continue
                     }
-                    if chars[i] == "=" {
-                        appendChunk("=", color: punctColor)
+                    if b == 61 {
+                        push(i, i + 1, .punct)
                         i += 1
                         continue
                     }
-                    if chars[i] == "\"" || chars[i] == "'" {
-                        let quote = chars[i]
+                    if b == 34 || b == 39 {
                         let qStart = i
                         i += 1
-                        while i < count && chars[i] != quote { i += 1 }
-                        if i < count { i += 1 }
-                        appendChunk(String(chars[qStart..<i]), color: stringColor)
+                        while i < n && buf[i] != b { i += 1 }
+                        if i < n { i += 1 }
+                        push(qStart, i, .string)
                         continue
                     }
                     let attrStart = i
-                    while i < count && !chars[i].isWhitespace && chars[i] != "=" && chars[i] != ">" && chars[i] != "/" {
-                        i += 1
-                    }
-                    appendChunk(String(chars[attrStart..<i]), color: attrColor)
+                    while i < n && !isWS(buf[i]) && buf[i] != 61 && buf[i] != 62 && buf[i] != 47 { i += 1 }
+                    if i == attrStart { i += 1 } // stray "/" inside a tag: consume it so tokenising always advances
+                    push(attrStart, i, .attr)
                 }
 
-                if i < count && chars[i] == ">" {
-                    appendChunk(">", color: punctColor)
+                if i < n && buf[i] == 62 {
+                    push(i, i + 1, .punct)
                     i += 1
                 }
             } else {
                 // Element text payload
                 let textStart = i
-                while i < count && chars[i] != "<" {
-                    i += 1
-                }
-                let raw = String(chars[textStart..<i])
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty && isNumericPayload(trimmed) {
-                    appendChunk(raw, color: .primary, weight: .medium)
+                while i < n && buf[i] != 60 { i += 1 }
+                if isWhitespaceOnly(buf, textStart, i) {
+                    pushWhitespace(textStart, i)
+                } else if isNumericPayload(buf, textStart, i) {
+                    push(textStart, i, .primaryMedium)
                 } else {
-                    appendChunk(raw, color: .primary)
+                    push(textStart, i, .primary)
                 }
             }
         }
 
-        return result
+        return spans
     }
 
-    private static func isNumericPayload(_ s: String) -> Bool {
+    private static func isWhitespaceOnly(_ buf: UnsafeBufferPointer<UInt8>, _ from: Int, _ to: Int) -> Bool {
+        var k = from
+        while k < to {
+            if !isWS(buf[k]) { return false }
+            k += 1
+        }
+        return true
+    }
+
+    private static func isNumericPayload(_ buf: UnsafeBufferPointer<UInt8>, _ from: Int, _ to: Int) -> Bool {
+        var lo = from
+        var hi = to
+        for k in from..<to where buf[k] >= 0x80 {
+            // Non-ASCII payloads (rare): fall back to full Unicode whitespace semantics.
+            let raw = String(decoding: UnsafeBufferPointer(rebasing: buf[from..<to]), as: UTF8.self)
+            return isNumericPayloadUnicode(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        while lo < hi && isWS(buf[lo]) { lo += 1 }
+        while hi > lo && isWS(buf[hi - 1]) { hi -= 1 }
+        guard lo < hi else { return false }
+        var hasDigit = false
+        var k = lo
+        while k < hi {
+            let b = buf[k]
+            if b >= 48 && b <= 57 {
+                hasDigit = true
+            } else if b == 46 || (b == 45 && k == lo) {
+                // allowed
+            } else {
+                return false
+            }
+            k += 1
+        }
+        return hasDigit
+    }
+
+    private static func isNumericPayloadUnicode(_ s: String) -> Bool {
+        guard !s.isEmpty else { return false }
         var hasDigit = false
         for (idx, ch) in s.enumerated() {
             if ch.isASCII && ch.isNumber {
