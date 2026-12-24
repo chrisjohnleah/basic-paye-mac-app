@@ -9,6 +9,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
     case employees
     case payslip
     case rtiXml
+    case company
 
     var id: String { rawValue }
 
@@ -18,6 +19,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .employees: return "Employees"
         case .payslip: return "Payslip"
         case .rtiXml: return "RTI XML"
+        case .company: return "Company"
         }
     }
 
@@ -27,6 +29,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .employees: return "person.2"
         case .payslip: return "doc.text"
         case .rtiXml: return "chevron.left.forwardslash.chevron.right"
+        case .company: return "building.2"
         }
     }
 
@@ -36,8 +39,16 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .employees: return "2"
         case .payslip: return "3"
         case .rtiXml: return "4"
+        case .company: return "5"
         }
     }
+}
+
+enum EmployeeListSource: String, CaseIterable, Identifiable {
+    case savedRoster = "Saved Roster"
+    case hmrcImport = "HMRC Import"
+
+    var id: String { rawValue }
 }
 
 enum PayInputBasis: String, CaseIterable, Identifiable {
@@ -47,10 +58,41 @@ enum PayInputBasis: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct AddEmployeeDraft: Equatable {
+    var fullName: String = ""
+    var payrollId: String = ""
+    var nino: String = ""
+    var taxCode: String = "1257L"
+    var w1m1: Bool = false
+    var niCategory: NiCategory = .A
+    var directorAnnual: Bool = false
+    var frequency: PayFrequency = .monthly
+    var grossPayText: String = "3500.00"
+    var studentLoan: StudentLoanPlan = .none
+    var postgradLoan: Bool = false
+    var pensionScheme: PensionScheme = .reliefAtSource
+
+    var parsedGrossPence: Int64? {
+        guard let p = MoneyFormat.parsePoundsToPence(grossPayText), p >= 0 else { return nil }
+        return p
+    }
+
+    var isTaxCodeValid: Bool {
+        (try? PayrollEngine.parseTaxCode(taxCode, w1m1: w1m1)) != nil
+    }
+
+    var canSave: Bool {
+        !fullName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && parsedGrossPence != nil
+            && isTaxCodeValid
+    }
+}
+
 struct ExportToast: Equatable, Identifiable {
     let id: UUID
-    let filename: String
+    let message: String
     let url: URL
+    let revealURLs: [URL]
 }
 
 // MARK: - UK 2026-27 Tax Calendar Helpers
@@ -156,13 +198,48 @@ enum UkTaxCalendar2026 {
 
 @MainActor
 final class PayrollAppState: ObservableObject {
+    let store: CompanyProfileStore
+    private var isHydrating: Bool = false
+
     @Published var selectedSection: AppSection = .calculator
     @Published var columnVisibility: NavigationSplitViewVisibility = .all
     @Published var showInspector: Bool = true
 
+    // Persistent Company Profile & Branding (Application Support JSON — never touches ~/HMRC/)
+    @Published var companyProfile: CompanyProfile {
+        didSet {
+            guard !isHydrating, companyProfile != oldValue else { return }
+            employer = companyProfile.toFpsEmployerInfo()
+            try? store.saveProfile(companyProfile)
+        }
+    }
+    @Published var companyLogoImage: NSImage?
+
+    // Persistent Saved Employee Roster
+    @Published var savedRoster: [SavedEmployee] = []
+    @Published var selectedSavedEmployeeId: SavedEmployee.ID?
+    @Published var loadedSavedEmployeeId: UUID? {
+        didSet {
+            guard !isHydrating, loadedSavedEmployeeId != oldValue else { return }
+            persistSessionSnapshot()
+        }
+    }
+    @Published var employeeListSource: EmployeeListSource = .savedRoster
+    @Published var savedEmployeeSortOrder: [KeyPathComparator<SavedEmployee>] = [
+        KeyPathComparator(\SavedEmployee.fullName)
+    ]
+    @Published var showAddEmployeeSheet: Bool = false
+    @Published var addEmployeeDraft: AddEmployeeDraft = AddEmployeeDraft()
+    @Published var savedToRosterRecently: Bool = false
+
     // Employer & Employee Context
     @Published var employer = FpsEmployerInfo()
-    @Published var employee = FpsEmployeeInfo()
+    @Published var employee = FpsEmployeeInfo() {
+        didSet {
+            guard !isHydrating, employee.paymentDate != oldValue.paymentDate else { return }
+            persistSessionSnapshot()
+        }
+    }
     @Published var loadedEmployeeId: Int64?
 
     // Calculator Inputs (HMRC 2026-27 £3,500/mo worked example by default)
@@ -176,7 +253,12 @@ final class PayrollAppState: ObservableObject {
             }
         }
     }
-    @Published var periodNumber: Int = 1
+    @Published var periodNumber: Int = 1 {
+        didSet {
+            guard !isHydrating, periodNumber != oldValue else { return }
+            persistSessionSnapshot()
+        }
+    }
     @Published var taxCodeText: String = "1257L"
     @Published var w1m1: Bool = false
     @Published var niCategory: NiCategory = .A
@@ -223,6 +305,73 @@ final class PayrollAppState: ObservableObject {
     @Published var xmlCopiedRecently: Bool = false
 
     private var toastDismissTask: Task<Void, Never>?
+
+    init(store: CompanyProfileStore = CompanyProfileStore()) {
+        self.store = store
+        let loadedProfile = store.loadProfile()
+        self.companyProfile = loadedProfile
+        self.employer = loadedProfile.toFpsEmployerInfo()
+        if let logoData = store.loadLogoData(for: loadedProfile) {
+            self.companyLogoImage = NSImage(data: logoData)
+        }
+        let loadedRoster = store.loadRoster()
+        self.savedRoster = loadedRoster
+        self.selectedSavedEmployeeId = loadedRoster.first?.id
+
+        self.isHydrating = true
+        if let session = store.loadSession() {
+            self.employee.paymentDate = session.lastPayDate
+            if let lastId = session.lastSelectedEmployeeId,
+               let match = loadedRoster.first(where: { $0.id == lastId }) {
+                self.applySavedEmployee(match, paymentDate: session.lastPayDate)
+            }
+            let maxPeriod = Int(self.frequency.periodsPerYear)
+            self.periodNumber = max(1, min(session.lastPeriodNumber, maxPeriod))
+        }
+        self.isHydrating = false
+    }
+
+    private func persistSessionSnapshot() {
+        let session = SessionSnapshot(
+            lastPayDate: employee.paymentDate,
+            lastPeriodNumber: periodNumber,
+            lastSelectedEmployeeId: loadedSavedEmployeeId
+        )
+        try? store.saveSession(session)
+    }
+
+    private func applySavedEmployee(_ emp: SavedEmployee, paymentDate: String) {
+        loadedSavedEmployeeId = emp.id
+        loadedEmployeeId = nil
+        employee = emp.toFpsEmployeeInfo(paymentDate: paymentDate)
+        taxCodeText = emp.taxCode.isEmpty ? "1257L" : emp.taxCode
+        w1m1 = emp.w1m1
+        niCategory = emp.niCategory
+        directorAnnual = emp.directorAnnual
+        studentLoan = emp.studentLoan
+        postgradLoan = emp.postgradLoan
+        frequency = emp.frequency
+        payInputBasis = .perPeriod
+        pensionScheme = emp.pensionScheme
+        pensionBasis = emp.pensionBasis
+        pensionEeBps = emp.pensionEeBps
+        pensionErBps = emp.pensionErBps
+
+        if emp.grossPayPence > 0 {
+            grossPayText = MoneyFormat.rtiDecimal(emp.grossPayPence)
+            needsGrossPayPrompt = false
+        } else {
+            grossPayText = ""
+            needsGrossPayPrompt = true
+        }
+
+        ytdTaxablePayPence = emp.ytdTaxablePayPence
+        ytdTaxPaidPence = emp.ytdTaxPaidPence
+        ytdNiPayPence = emp.ytdNiPayPence
+        ytdEeNiPence = emp.ytdEeNiPence
+        ytdErNiPence = emp.ytdErNiPence
+        syncYtdTextsFromPence()
+    }
 
     // MARK: Computed Validation & Live Calculation
 
@@ -372,9 +521,54 @@ final class PayrollAppState: ObservableObject {
         }
     }
 
+    var filteredSavedRoster: [SavedEmployee] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return savedRoster }
+        return savedRoster.filter { emp in
+            emp.fullName.lowercased().contains(q)
+                || emp.payrollId.lowercased().contains(q)
+                || emp.taxCode.lowercased().contains(q)
+                || emp.niCategory.rawValue.lowercased().contains(q)
+                || emp.nino.lowercased().contains(q)
+        }
+    }
+
     var selectedTableEmployee: ImportedEmployee? {
         guard let id = selectedEmployeeTableId, let snapshot else { return nil }
         return snapshot.employees.first { $0.id == id }
+    }
+
+    var selectedSavedEmployee: SavedEmployee? {
+        guard let id = selectedSavedEmployeeId else { return nil }
+        return savedRoster.first { $0.id == id }
+    }
+
+    var effectiveEmployeeListSource: EmployeeListSource {
+        if snapshot == nil {
+            return .savedRoster
+        }
+        if savedRoster.isEmpty {
+            return .hmrcImport
+        }
+        return employeeListSource
+    }
+
+    var canBatchExportPayslips: Bool {
+        switch effectiveEmployeeListSource {
+        case .savedRoster:
+            return !savedRoster.isEmpty
+        case .hmrcImport:
+            return !(snapshot?.employees.isEmpty ?? true)
+        }
+    }
+
+    var batchExportCount: Int {
+        switch effectiveEmployeeListSource {
+        case .savedRoster:
+            return savedRoster.count
+        case .hmrcImport:
+            return snapshot?.employees.count ?? 0
+        }
     }
 
     // MARK: Actions
@@ -398,7 +592,8 @@ final class PayrollAppState: ObservableObject {
 
     func resetToHmrcExample() {
         loadedEmployeeId = nil
-        employer = FpsEmployerInfo()
+        loadedSavedEmployeeId = nil
+        employer = companyProfile.toFpsEmployerInfo()
         employee = FpsEmployeeInfo()
         payInputBasis = .perPeriod
         grossPayText = "3500.00"
@@ -441,8 +636,21 @@ final class PayrollAppState: ObservableObject {
     }
 
     func showExportToast(for url: URL) {
+        showToast(message: "Saved \(url.lastPathComponent)", url: url, revealURLs: [url])
+    }
+
+    func showBatchExportToast(count: Int, folderURL: URL, exportedURLs: [URL]) {
+        let label = count == 1 ? "Saved 1 payslip" : "Saved \(count) payslips"
+        showToast(
+            message: label,
+            url: folderURL,
+            revealURLs: exportedURLs.isEmpty ? [folderURL] : exportedURLs
+        )
+    }
+
+    private func showToast(message: String, url: URL, revealURLs: [URL]) {
         toastDismissTask?.cancel()
-        let toast = ExportToast(id: UUID(), filename: url.lastPathComponent, url: url)
+        let toast = ExportToast(id: UUID(), message: message, url: url, revealURLs: revealURLs)
         exportToast = toast
         toastDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(6))
@@ -456,6 +664,155 @@ final class PayrollAppState: ObservableObject {
         exportToast = nil
     }
 
+    // MARK: Company Logo & Persistent Roster Actions
+
+    func chooseCompanyLogoPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Company Logo"
+        panel.message = "Stored locally in Application Support for payslip headers."
+        panel.prompt = "Choose Logo"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff, .pdf]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            var updated = companyProfile
+            try store.importLogo(from: url, into: &updated)
+            isHydrating = true
+            companyProfile = updated
+            employer = updated.toFpsEmployerInfo()
+            isHydrating = false
+            if let data = store.loadLogoData(for: updated) {
+                companyLogoImage = NSImage(data: data)
+            }
+        } catch {
+            showError(title: "Could Not Import Logo", message: error.localizedDescription)
+        }
+    }
+
+    func removeCompanyLogo() {
+        do {
+            var updated = companyProfile
+            try store.removeLogo(from: &updated)
+            isHydrating = true
+            companyProfile = updated
+            employer = updated.toFpsEmployerInfo()
+            isHydrating = false
+            companyLogoImage = nil
+        } catch {
+            showError(title: "Could Not Remove Logo", message: error.localizedDescription)
+        }
+    }
+
+    func saveCurrentCalculatorToRoster() {
+        let name = employee.fullName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = employee.payrollId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = SavedEmployee(
+            id: loadedSavedEmployeeId ?? UUID(),
+            fullName: name.isEmpty ? "Employee" : name,
+            payrollId: pid.isEmpty ? nextPayrollId() : pid,
+            nino: employee.nino.trimmingCharacters(in: .whitespacesAndNewlines),
+            taxCode: taxCodeText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+            w1m1: w1m1,
+            niCategory: niCategory,
+            directorAnnual: directorAnnual,
+            studentLoan: studentLoan,
+            postgradLoan: postgradLoan,
+            frequency: frequency,
+            grossPayPence: parsedGrossPence ?? 0,
+            pensionScheme: pensionScheme,
+            pensionBasis: pensionBasis,
+            pensionEeBps: pensionEeBps,
+            pensionErBps: pensionErBps,
+            ytdTaxablePayPence: ytdTaxablePayPence,
+            ytdTaxPaidPence: ytdTaxPaidPence,
+            ytdNiPayPence: ytdNiPayPence,
+            ytdEeNiPence: ytdEeNiPence,
+            ytdErNiPence: ytdErNiPence
+        )
+
+        do {
+            savedRoster = try store.save(record)
+            loadedSavedEmployeeId = record.id
+            selectedSavedEmployeeId = record.id
+            savedToRosterRecently = true
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(1.6))
+                self?.savedToRosterRecently = false
+            }
+        } catch {
+            showError(title: "Could Not Save Employee", message: error.localizedDescription)
+        }
+    }
+
+    func addSavedEmployee(_ employeeRecord: SavedEmployee, loadIntoCalculator: Bool = false) {
+        do {
+            savedRoster = try store.save(employeeRecord)
+            selectedSavedEmployeeId = employeeRecord.id
+            employeeListSource = .savedRoster
+            if loadIntoCalculator {
+                loadSavedEmployeeIntoCalculator(employeeRecord, navigateTo: .calculator)
+            }
+        } catch {
+            showError(title: "Could Not Save Employee", message: error.localizedDescription)
+        }
+    }
+
+    func deleteSavedEmployee(id: UUID) {
+        do {
+            savedRoster = try store.delete(id: id)
+            if selectedSavedEmployeeId == id {
+                selectedSavedEmployeeId = savedRoster.first?.id
+            }
+            if loadedSavedEmployeeId == id {
+                loadedSavedEmployeeId = nil
+            }
+        } catch {
+            showError(title: "Could Not Delete Employee", message: error.localizedDescription)
+        }
+    }
+
+    func loadSavedEmployeeIntoCalculator(_ emp: SavedEmployee, navigateTo destination: AppSection = .calculator) {
+        employer = companyProfile.toFpsEmployerInfo()
+        isHydrating = true
+        let payDateStr = employee.paymentDate.isEmpty ? "2026-04-30" : employee.paymentDate
+        applySavedEmployee(emp, paymentDate: payDateStr)
+        let payDate = UkTaxCalendar2026.parseIsoDate(payDateStr)
+        periodNumber = UkTaxCalendar2026.taxPeriod(for: payDate, frequency: frequency)
+        isHydrating = false
+        persistSessionSnapshot()
+        selectedSection = destination
+    }
+
+    func importCurrentSnapshotToRoster() {
+        guard let snapshot else { return }
+        do {
+            savedRoster = try store.importFromHmrcSnapshot(snapshot)
+            selectedSavedEmployeeId = savedRoster.first?.id
+            employeeListSource = .savedRoster
+        } catch {
+            showError(title: "Could Not Import to Roster", message: error.localizedDescription)
+        }
+    }
+
+    func openAddEmployeeSheet() {
+        var draft = AddEmployeeDraft()
+        draft.payrollId = nextPayrollId()
+        addEmployeeDraft = draft
+        showAddEmployeeSheet = true
+    }
+
+    func nextPayrollId() -> String {
+        let existing = Set(savedRoster.map { $0.payrollId.uppercased() })
+        var n = savedRoster.count + 1
+        while existing.contains(String(format: "EMP%03d", n)) {
+            n += 1
+        }
+        return String(format: "EMP%03d", n)
+    }
+
     func loadSampleCompany() {
         let sample = SampleCompany.snapshot()
         snapshot = sample
@@ -464,6 +821,7 @@ final class PayrollAppState: ObservableObject {
             employer = firstEmployer.toFpsEmployerInfo()
         }
         selectedEmployeeTableId = sample.employees.first?.id
+        employeeListSource = .hmrcImport
     }
 
     func loadDefaultHmrcDatabase() {
@@ -507,6 +865,7 @@ final class PayrollAppState: ObservableObject {
                 employer = firstEmployer.toFpsEmployerInfo()
             }
             selectedEmployeeTableId = loaded.employees.first?.id
+            employeeListSource = .hmrcImport
             selectedSection = .employees
         } catch {
             importErrorMessage = error.localizedDescription
@@ -516,6 +875,7 @@ final class PayrollAppState: ObservableObject {
 
     func loadEmployeeIntoCalculator(_ emp: ImportedEmployee, navigateTo destination: AppSection = .calculator) {
         loadedEmployeeId = emp.id
+        loadedSavedEmployeeId = nil
         if let matchEmployer = snapshot?.employers.first(where: { $0.id == emp.employerId }) ?? snapshot?.employers.first {
             employer = matchEmployer.toFpsEmployerInfo()
         }
@@ -586,14 +946,137 @@ final class PayrollAppState: ObservableObject {
         panel.allowedContentTypes = [.pdf]
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let sheet = PayslipPaperView(
+        let wrotePdf = renderPayslipPdf(
             employer: employer,
+            companyProfile: companyProfile,
+            logoImage: companyLogoImage,
             employee: employee,
             input: currentPayslipInput,
             result: result,
             ytdPayPence: ytdTaxablePayPence + result.taxablePayPence,
             ytdTaxPence: ytdTaxPaidPence + result.payeTaxPence,
-            ytdEeNiPence: ytdEeNiPence + result.employeeNiPence
+            ytdEeNiPence: ytdEeNiPence + result.employeeNiPence,
+            to: url
+        )
+
+        if wrotePdf {
+            showExportToast(for: url)
+        } else {
+            showError(
+                title: "Could Not Export Payslip PDF",
+                message: "Unable to create PDF at \"\(url.lastPathComponent)\". Check write permissions and try again."
+            )
+        }
+    }
+
+    func exportAllPayslipsPdf() {
+        let useHmrc = effectiveEmployeeListSource == .hmrcImport
+        let payDateStr = employee.paymentDate.isEmpty ? "2026-04-30" : employee.paymentDate
+        let payDate = UkTaxCalendar2026.parseIsoDate(payDateStr)
+
+        let employeesToExport: [SavedEmployee]
+        let exportEmployer: FpsEmployerInfo
+        if useHmrc, let snapshot {
+            employeesToExport = snapshot.employees.map { SavedEmployee.fromImported($0) }
+            exportEmployer = snapshot.employers.first?.toFpsEmployerInfo() ?? companyProfile.toFpsEmployerInfo()
+        } else {
+            employeesToExport = savedRoster
+            exportEmployer = companyProfile.toFpsEmployerInfo()
+        }
+
+        guard !employeesToExport.isEmpty else {
+            showError(
+                title: "No Employees to Export",
+                message: "Add employees to your roster or open an HMRC database before batch exporting payslips."
+            )
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = "Export All Payslips PDF"
+        panel.message = "Choose a folder to save \(employeesToExport.count) branded 2026–27 PDF payslips."
+        panel.prompt = "Export PDFs"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+
+        var exportedURLs: [URL] = []
+        var skippedNames: [String] = []
+        var usedFilenames: Set<String> = []
+
+        for emp in employeesToExport {
+            let period = Int64(UkTaxCalendar2026.taxPeriod(for: payDate, frequency: emp.frequency))
+            let input = emp.toPayslipInput(periodNumber: period)
+            guard let result = try? PayrollEngine.calculatePayslip(input) else {
+                skippedNames.append(emp.fullName)
+                continue
+            }
+            let empInfo = emp.toFpsEmployeeInfo(paymentDate: payDateStr)
+            let safeId = sanitizeFilenameComponent(emp.payrollId.isEmpty ? "EMP" : emp.payrollId)
+            let safeName = sanitizeFilenameComponent(emp.fullName.isEmpty ? "Employee" : emp.fullName)
+            var baseName = "Payslip-\(safeId)-\(safeName)-2026-27-P\(period)"
+            var suffix = 2
+            while usedFilenames.contains(baseName.lowercased()) {
+                baseName = "Payslip-\(safeId)-\(safeName)-2026-27-P\(period)-\(suffix)"
+                suffix += 1
+            }
+            usedFilenames.insert(baseName.lowercased())
+            let fileURL = folderURL.appendingPathComponent("\(baseName).pdf")
+
+            let ok = renderPayslipPdf(
+                employer: exportEmployer,
+                companyProfile: companyProfile,
+                logoImage: companyLogoImage,
+                employee: empInfo,
+                input: input,
+                result: result,
+                ytdPayPence: emp.ytdTaxablePayPence + result.taxablePayPence,
+                ytdTaxPence: emp.ytdTaxPaidPence + result.payeTaxPence,
+                ytdEeNiPence: emp.ytdEeNiPence + result.employeeNiPence,
+                to: fileURL
+            )
+            if ok {
+                exportedURLs.append(fileURL)
+            } else {
+                skippedNames.append(emp.fullName)
+            }
+        }
+
+        if !exportedURLs.isEmpty {
+            showBatchExportToast(count: exportedURLs.count, folderURL: folderURL, exportedURLs: exportedURLs)
+        }
+        if !skippedNames.isEmpty {
+            showError(
+                title: exportedURLs.isEmpty ? "Could Not Export Payslips" : "Some Payslips Skipped",
+                message: "Could not generate PDF for: \(skippedNames.joined(separator: ", ")). Check their tax code and write permissions."
+            )
+        }
+    }
+
+    private func renderPayslipPdf(
+        employer: FpsEmployerInfo,
+        companyProfile: CompanyProfile,
+        logoImage: NSImage?,
+        employee: FpsEmployeeInfo,
+        input: PayslipInput,
+        result: PayslipResult,
+        ytdPayPence: Int64,
+        ytdTaxPence: Int64,
+        ytdEeNiPence: Int64,
+        to url: URL
+    ) -> Bool {
+        let sheet = PayslipPaperView(
+            employer: employer,
+            companyProfile: companyProfile,
+            logoImage: logoImage,
+            employee: employee,
+            input: input,
+            result: result,
+            ytdPayPence: ytdPayPence,
+            ytdTaxPence: ytdTaxPence,
+            ytdEeNiPence: ytdEeNiPence
         )
         .frame(width: 595, height: 842)
         .environment(\.colorScheme, .light)
@@ -612,21 +1095,24 @@ final class PayrollAppState: ObservableObject {
             pdfContext.closePDF()
             wrotePdf = true
         }
+        return wrotePdf
+    }
 
-        if wrotePdf {
-            showExportToast(for: url)
-        } else {
-            showError(
-                title: "Could Not Export Payslip PDF",
-                message: "Unable to create PDF at \"\(url.lastPathComponent)\". Check write permissions and try again."
-            )
-        }
+    private func sanitizeFilenameComponent(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
+        let collapsed = String(cleaned)
+            .split(separator: "-", omittingEmptySubsequences: true)
+            .joined(separator: "-")
+        return collapsed.isEmpty ? "Employee" : collapsed
     }
 
     func printPayslip() {
         guard let result = latestValidResult else { return }
         let sheet = PayslipPaperView(
             employer: employer,
+            companyProfile: companyProfile,
+            logoImage: companyLogoImage,
             employee: employee,
             input: currentPayslipInput,
             result: result,
@@ -717,6 +1203,8 @@ struct RootContentView: View {
                 PayslipWorkspaceView(state: state)
             case .rtiXml:
                 RtiXmlWorkspaceView(state: state)
+            case .company:
+                CompanyBrandingView(state: state, isSettingsWindow: false)
             }
         }
         .navigationSplitViewStyle(.balanced)
@@ -759,7 +1247,7 @@ private struct ExportToastBanner: View {
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.secondary)
 
-            Text("Saved \(toast.filename)")
+            Text(toast.message)
                 .font(.callout.weight(.medium))
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -768,7 +1256,7 @@ private struct ExportToastBanner: View {
                 .frame(height: 14)
 
             Button("Reveal in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([toast.url])
+                NSWorkspace.shared.activateFileViewerSelecting(toast.revealURLs)
             }
             .buttonStyle(.link)
             .font(.callout)
@@ -804,24 +1292,47 @@ private struct EmployeeSwitcherMenu: View {
     @ObservedObject var state: PayrollAppState
     let destination: AppSection
 
+    private var hasAnyEmployees: Bool {
+        !state.savedRoster.isEmpty || !(state.snapshot?.employees.isEmpty ?? true)
+    }
+
     var body: some View {
-        if let employees = state.snapshot?.employees, !employees.isEmpty {
+        if hasAnyEmployees {
             Menu {
-                ForEach(employees) { emp in
-                    Button {
-                        state.loadEmployeeIntoCalculator(emp, navigateTo: destination)
-                    } label: {
-                        if state.loadedEmployeeId == emp.id {
-                            Label("\(emp.fullName) (\(emp.payrollId))", systemImage: "checkmark")
-                        } else {
-                            Text("\(emp.fullName) (\(emp.payrollId))")
+                if !state.savedRoster.isEmpty {
+                    Section("Saved Roster") {
+                        ForEach(state.savedRoster) { emp in
+                            Button {
+                                state.loadSavedEmployeeIntoCalculator(emp, navigateTo: destination)
+                            } label: {
+                                if state.loadedSavedEmployeeId == emp.id {
+                                    Label("\(emp.fullName) (\(emp.payrollId))", systemImage: "checkmark")
+                                } else {
+                                    Text("\(emp.fullName) (\(emp.payrollId))")
+                                }
+                            }
+                        }
+                    }
+                }
+                if let employees = state.snapshot?.employees, !employees.isEmpty {
+                    Section("HMRC Import (Read-Only)") {
+                        ForEach(employees) { emp in
+                            Button {
+                                state.loadEmployeeIntoCalculator(emp, navigateTo: destination)
+                            } label: {
+                                if state.loadedEmployeeId == emp.id {
+                                    Label("\(emp.fullName) (\(emp.payrollId))", systemImage: "checkmark")
+                                } else {
+                                    Text("\(emp.fullName) (\(emp.payrollId))")
+                                }
+                            }
                         }
                     }
                 }
             } label: {
                 Label(state.employee.fullName, systemImage: "person.crop.circle")
             }
-            .help("Switch active employee from loaded payroll database")
+            .help("Switch active employee from your saved roster or loaded HMRC database")
         }
     }
 }
@@ -840,17 +1351,6 @@ struct CalculatorWorkspaceView: View {
             set: { newDate in
                 state.employee.paymentDate = UkTaxCalendar2026.formatIsoDate(newDate)
                 state.periodNumber = UkTaxCalendar2026.taxPeriod(for: newDate, frequency: state.frequency)
-            }
-        )
-    }
-
-    private var payeRefBinding: Binding<String> {
-        Binding(
-            get: { state.employer.payeReference },
-            set: { raw in
-                let (officeNo, officeRef) = RtiXmlGenerator.splitPayeRef(raw)
-                state.employer.taxOfficeNumber = officeNo
-                state.employer.taxOfficeReference = officeRef
             }
         )
     }
@@ -1070,13 +1570,13 @@ struct CalculatorWorkspaceView: View {
                         .datePickerStyle(.field)
 
                     LabeledContent("Employer Name") {
-                        TextField("Company Ltd", text: $state.employer.employerName)
+                        TextField("Company Ltd", text: $state.companyProfile.companyName)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 238)
                     }
 
                     LabeledContent("PAYE Reference") {
-                        TextField("120/AB12345", text: payeRefBinding)
+                        TextField("120/AB12345", text: $state.companyProfile.payeRef)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.body, design: .monospaced))
                             .frame(width: 140)
@@ -1145,6 +1645,17 @@ struct CalculatorWorkspaceView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 EmployeeSwitcherMenu(state: state, destination: .calculator)
+
+                Button {
+                    state.saveCurrentCalculatorToRoster()
+                } label: {
+                    Label(
+                        state.savedToRosterRecently ? "Saved" : "Save to Roster",
+                        systemImage: state.savedToRosterRecently ? "checkmark" : "person.badge.plus"
+                    )
+                    .contentTransition(.symbolEffect(.replace))
+                }
+                .help("Save this employee's pay, tax code, pension, and YTD setup to your persistent staff roster")
 
                 Button {
                     state.resetToHmrcExample()
@@ -1468,12 +1979,16 @@ private struct LedgerRow: View {
     }
 }
 
-// MARK: - 2. Employees & Read-Only HMRC SQLite Import
+// MARK: - 2. Employees (Persistent Saved Roster + Read-Only HMRC SQLite Import)
 
 struct EmployeesWorkspaceView: View {
     @ObservedObject var state: PayrollAppState
 
-    private var sortedEmployees: [ImportedEmployee] {
+    private var sortedSavedEmployees: [SavedEmployee] {
+        state.filteredSavedRoster.sorted(using: state.savedEmployeeSortOrder)
+    }
+
+    private var sortedHmrcEmployees: [ImportedEmployee] {
         state.filteredEmployees.sorted(using: state.employeeSortOrder)
     }
 
@@ -1481,135 +1996,69 @@ struct EmployeesWorkspaceView: View {
         HmrcImporter.firstExistingDefaultPath() != nil
     }
 
+    private var showSourcePicker: Bool {
+        !state.savedRoster.isEmpty && state.snapshot != nil
+    }
+
+    private var subtitleText: String {
+        switch state.effectiveEmployeeListSource {
+        case .savedRoster:
+            let count = state.savedRoster.count
+            return count == 0
+                ? "Persistent Staff Roster & HMRC Read-Only Import"
+                : "\(count) saved \(count == 1 ? "employee" : "employees") · \(state.companyProfile.companyName)"
+        case .hmrcImport:
+            if let snap = state.snapshot {
+                return "\(snap.employees.count) imported · \(snap.sourcePath)"
+            }
+            return "HMRC Basic PAYE Tools Read-Only Import"
+        }
+    }
+
     var body: some View {
-        Group {
-            if let snapshot = state.snapshot {
-                VStack(spacing: 0) {
-                    if let emp = snapshot.employers.first {
-                        HStack(spacing: 16) {
-                            Text(emp.name)
-                                .font(.headline)
-                            if !emp.payeRef.isEmpty {
-                                Text("PAYE \(emp.payeRef)")
-                                    .font(.system(.subheadline, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            if !emp.accountsOfficeRef.isEmpty {
-                                Text("AO \(emp.accountsOfficeRef)")
-                                    .font(.system(.subheadline, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text("Read-only")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(Color(nsColor: .windowBackgroundColor))
-
-                        Divider()
+        VStack(spacing: 0) {
+            if showSourcePicker {
+                HStack(spacing: 12) {
+                    Picker("Source", selection: $state.employeeListSource) {
+                        Text("Saved Roster (\(state.savedRoster.count))").tag(EmployeeListSource.savedRoster)
+                        Text("HMRC Import (\(state.snapshot?.employees.count ?? 0))").tag(EmployeeListSource.hmrcImport)
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 280)
 
-                    if sortedEmployees.isEmpty {
-                        ContentUnavailableView {
-                            Label("No Employees", systemImage: "person.slash")
-                        } description: {
-                            Text(snapshot.employees.isEmpty
-                                ? "This HMRC database has 0 employee records for 2026–27."
-                                : "No employees match \"\(state.searchQuery)\".")
-                        } actions: {
-                            if snapshot.employees.isEmpty {
-                                HStack(spacing: 10) {
-                                    Button("Open Another DB…") {
-                                        state.openHmrcDatabasePanel()
-                                    }
-                                    .buttonStyle(.borderedProminent)
+                    Spacer()
 
-                                    Button("Load Sample Company") {
-                                        state.loadSampleCompany()
-                                    }
-                                }
-                            } else {
-                                Button("Clear Filter") {
-                                    state.searchQuery = ""
-                                }
-                            }
+                    if state.effectiveEmployeeListSource == .hmrcImport,
+                       let snap = state.snapshot, !snap.employees.isEmpty {
+                        Button("Save All to Roster") {
+                            state.importCurrentSnapshotToRoster()
                         }
-                    } else {
-                        Table(sortedEmployees, selection: $state.selectedEmployeeTableId, sortOrder: $state.employeeSortOrder) {
-                            TableColumn("Name", value: \.fullName) { emp in
-                                Text(emp.fullName)
-                                    .fontWeight(.medium)
-                            }
-
-                            TableColumn("Payroll ID", value: \.payrollId) { emp in
-                                Text(emp.payrollId)
-                                    .font(.system(.body, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .width(min: 80, ideal: 95)
-
-                            TableColumn("Tax Code", value: \.taxCode) { emp in
-                                Text(emp.w1m1 ? "\(emp.taxCode) X" : emp.taxCode)
-                                    .font(.system(.body, design: .monospaced))
-                            }
-                            .width(min: 75, ideal: 90)
-
-                            TableColumn("NI", value: \.niLetter) { emp in
-                                Text(emp.niLetter)
-                                    .font(.system(.body, design: .monospaced))
-                            }
-                            .width(36)
-
-                            TableColumn("YTD Pay", value: \.ytdPayPence) { emp in
-                                Text(MoneyFormat.gbp(emp.ytdPayPence))
-                                    .monospacedDigit()
-                            }
-                            .alignment(.trailing)
-
-                            TableColumn("YTD Tax", value: \.ytdTaxPence) { emp in
-                                Text(MoneyFormat.gbp(emp.ytdTaxPence))
-                                    .monospacedDigit()
-                            }
-                            .alignment(.trailing)
-
-                            TableColumn("YTD EE NI", value: \.ytdEeNiPence) { emp in
-                                Text(MoneyFormat.gbp(emp.ytdEeNiPence))
-                                    .monospacedDigit()
-                            }
-                            .alignment(.trailing)
-                        }
-                        .tableStyle(.inset(alternatesRowBackgrounds: true))
-                        .contextMenu(forSelectionType: ImportedEmployee.ID.self) { ids in
-                            if let id = ids.first,
-                               let emp = snapshot.employees.first(where: { $0.id == id }) {
-                                Button("Run Pay in Calculator") {
-                                    state.loadEmployeeIntoCalculator(emp, navigateTo: .calculator)
-                                }
-                                Button("Preview Payslip") {
-                                    state.loadEmployeeIntoCalculator(emp, navigateTo: .payslip)
-                                }
-                            }
-                        } primaryAction: { ids in
-                            if let id = ids.first,
-                               let emp = snapshot.employees.first(where: { $0.id == id }) {
-                                state.loadEmployeeIntoCalculator(emp, navigateTo: .calculator)
-                            }
-                        }
+                        .controlSize(.small)
                     }
                 }
-            } else {
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(Color(nsColor: .windowBackgroundColor))
+
+                Divider()
+            }
+
+            if state.savedRoster.isEmpty && state.snapshot == nil {
                 ContentUnavailableView {
-                    Label("No Payroll Database Loaded", systemImage: "externaldrive.badge.checkmark")
+                    Label("No Employees Yet", systemImage: "person.2")
                 } description: {
-                    Text(state.importErrorMessage ?? "Open an HMRC Basic PAYE Tools sqlite3.db file strictly read-only, or load sample employees to explore.")
+                    Text(state.importErrorMessage ?? "Add staff to your persistent local roster, open an HMRC Basic PAYE Tools sqlite3.db file strictly read-only, or load sample employees.")
                 } actions: {
                     HStack(spacing: 10) {
+                        Button("Add Employee…") {
+                            state.openAddEmployeeSheet()
+                        }
+                        .buttonStyle(.borderedProminent)
+
                         Button("Open HMRC sqlite3.db…") {
                             state.openHmrcDatabasePanel()
                         }
-                        .buttonStyle(.borderedProminent)
 
                         Button("Load ~/HMRC/ DB") {
                             state.loadDefaultHmrcDatabase()
@@ -1623,47 +2072,95 @@ struct EmployeesWorkspaceView: View {
                         }
                     }
                 }
+            } else if state.effectiveEmployeeListSource == .savedRoster {
+                savedRosterContent
+            } else if let snapshot = state.snapshot {
+                hmrcSnapshotContent(snapshot)
             }
+        }
+        .sheet(isPresented: $state.showAddEmployeeSheet) {
+            AddEmployeeSheet(state: state)
         }
         .inspector(isPresented: $state.showInspector) {
             Group {
-                if let selected = state.selectedTableEmployee {
-                    EmployeeDetailInspector(employee: selected, state: state)
+                if state.effectiveEmployeeListSource == .savedRoster {
+                    if let selected = state.selectedSavedEmployee {
+                        SavedEmployeeDetailInspector(employee: selected, state: state)
+                    } else {
+                        ContentUnavailableView(
+                            "No Employee Selected",
+                            systemImage: "person.crop.rectangle",
+                            description: Text("Select a saved employee to inspect details or double-click a row to run pay.")
+                        )
+                    }
                 } else {
-                    ContentUnavailableView(
-                        "No Employee Selected",
-                        systemImage: "person.crop.rectangle",
-                        description: Text("Select an employee to inspect 2026–27 YTD figures or double-click a row to run pay.")
-                    )
+                    if let selected = state.selectedTableEmployee {
+                        EmployeeDetailInspector(employee: selected, state: state)
+                    } else {
+                        ContentUnavailableView(
+                            "No Employee Selected",
+                            systemImage: "person.crop.rectangle",
+                            description: Text("Select an employee to inspect 2026–27 YTD figures or double-click a row to run pay.")
+                        )
+                    }
                 }
             }
             .inspectorColumnWidth(min: 330, ideal: 370, max: 420)
         }
         .navigationTitle("Employees")
-        .navigationSubtitle(state.snapshot.map { "\($0.employees.count) employees · \($0.sourcePath)" } ?? "HMRC Basic PAYE Tools Read-Only Import")
+        .navigationSubtitle(subtitleText)
         .searchable(text: $state.searchQuery, prompt: "Filter employees")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    state.loadDefaultHmrcDatabase()
+                    state.openAddEmployeeSheet()
                 } label: {
-                    Label("Load ~/HMRC/ DB", systemImage: "externaldrive")
+                    Label("Add Employee", systemImage: "plus")
                 }
-                .help("Detect and open HMRC sqlite3.db in ~/HMRC/ (read-only)")
+                .help("Add a new employee to your persistent staff roster")
+
+                Button(role: .destructive) {
+                    if let id = state.selectedSavedEmployeeId {
+                        state.deleteSavedEmployee(id: id)
+                    }
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                .disabled(state.effectiveEmployeeListSource != .savedRoster || state.selectedSavedEmployeeId == nil)
+                .help("Delete the selected employee from your saved roster")
 
                 Button {
-                    state.openHmrcDatabasePanel()
+                    state.exportAllPayslipsPdf()
                 } label: {
-                    Label("Open HMRC DB", systemImage: "folder")
+                    Label("Export All PDFs", systemImage: "square.and.arrow.up.on.square")
                 }
-                .help("Open an HMRC sqlite3.db file strictly read-only (⌘O)")
+                .disabled(!state.canBatchExportPayslips)
+                .help("Export branded 2026–27 PDF payslips for all \(state.batchExportCount) employees to a folder")
 
-                Button {
-                    state.loadSampleCompany()
+                Menu {
+                    Button {
+                        state.loadDefaultHmrcDatabase()
+                    } label: {
+                        Label("Load ~/HMRC/ DB (Read-Only)", systemImage: "externaldrive")
+                    }
+
+                    Button {
+                        state.openHmrcDatabasePanel()
+                    } label: {
+                        Label("Open HMRC sqlite3.db…", systemImage: "folder")
+                    }
+
+                    Divider()
+
+                    Button {
+                        state.loadSampleCompany()
+                    } label: {
+                        Label("Load Sample Company", systemImage: "person.3")
+                    }
                 } label: {
-                    Label("Sample Data", systemImage: "person.3")
+                    Label("Import", systemImage: "externaldrive")
                 }
-                .help("Load built-in 2026–27 sample UK company")
+                .help("Open HMRC sqlite3.db strictly read-only or load built-in sample data")
 
                 Button {
                     state.showInspector.toggle()
@@ -1673,6 +2170,414 @@ struct EmployeesWorkspaceView: View {
                 .help("Toggle Employee Inspector (⌥⌘I)")
             }
         }
+    }
+
+    @ViewBuilder
+    private var savedRosterContent: some View {
+        if sortedSavedEmployees.isEmpty {
+            ContentUnavailableView {
+                Label("No Matching Employees", systemImage: "person.slash")
+            } description: {
+                Text("No saved employees match \"\(state.searchQuery)\".")
+            } actions: {
+                Button("Clear Filter") {
+                    state.searchQuery = ""
+                }
+            }
+        } else {
+            Table(sortedSavedEmployees, selection: $state.selectedSavedEmployeeId, sortOrder: $state.savedEmployeeSortOrder) {
+                TableColumn("Name", value: \.fullName) { emp in
+                    Text(emp.fullName)
+                        .fontWeight(.medium)
+                }
+
+                TableColumn("Payroll ID", value: \.payrollId) { emp in
+                    Text(emp.payrollId)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 80, ideal: 95)
+
+                TableColumn("Tax Code", value: \.taxCode) { emp in
+                    Text(emp.w1m1 ? "\(emp.taxCode) X" : emp.taxCode)
+                        .font(.system(.body, design: .monospaced))
+                }
+                .width(min: 75, ideal: 90)
+
+                TableColumn("NI", value: \.niCategoryLetter) { emp in
+                    Text(emp.niCategory.rawValue)
+                        .font(.system(.body, design: .monospaced))
+                }
+                .width(36)
+
+                TableColumn("Gross Pay", value: \.grossPayPence) { emp in
+                    Text(MoneyFormat.gbp(emp.grossPayPence))
+                        .monospacedDigit()
+                }
+                .alignment(.trailing)
+
+                TableColumn("YTD Pay", value: \.ytdTaxablePayPence) { emp in
+                    Text(MoneyFormat.gbp(emp.ytdTaxablePayPence))
+                        .monospacedDigit()
+                }
+                .alignment(.trailing)
+
+                TableColumn("YTD Tax", value: \.ytdTaxPaidPence) { emp in
+                    Text(MoneyFormat.gbp(emp.ytdTaxPaidPence))
+                        .monospacedDigit()
+                }
+                .alignment(.trailing)
+            }
+            .tableStyle(.inset(alternatesRowBackgrounds: true))
+            .contextMenu(forSelectionType: SavedEmployee.ID.self) { ids in
+                if let id = ids.first,
+                   let emp = state.savedRoster.first(where: { $0.id == id }) {
+                    Button("Run Pay in Calculator") {
+                        state.loadSavedEmployeeIntoCalculator(emp, navigateTo: .calculator)
+                    }
+                    Button("Preview Payslip") {
+                        state.loadSavedEmployeeIntoCalculator(emp, navigateTo: .payslip)
+                    }
+                    Divider()
+                    Button("Delete from Roster", role: .destructive) {
+                        state.deleteSavedEmployee(id: emp.id)
+                    }
+                }
+            } primaryAction: { ids in
+                if let id = ids.first,
+                   let emp = state.savedRoster.first(where: { $0.id == id }) {
+                    state.loadSavedEmployeeIntoCalculator(emp, navigateTo: .calculator)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hmrcSnapshotContent(_ snapshot: PayrollSnapshot) -> some View {
+        VStack(spacing: 0) {
+            if let emp = snapshot.employers.first {
+                HStack(spacing: 16) {
+                    Text(emp.name)
+                        .font(.headline)
+                    if !emp.payeRef.isEmpty {
+                        Text("PAYE \(emp.payeRef)")
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    if !emp.accountsOfficeRef.isEmpty {
+                        Text("AO \(emp.accountsOfficeRef)")
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !showSourcePicker && !snapshot.employees.isEmpty {
+                        Button("Save All to Roster") {
+                            state.importCurrentSnapshotToRoster()
+                        }
+                        .controlSize(.small)
+                    }
+                    Text("Read-only")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color(nsColor: .windowBackgroundColor))
+
+                Divider()
+            }
+
+            if sortedHmrcEmployees.isEmpty {
+                ContentUnavailableView {
+                    Label("No Employees", systemImage: "person.slash")
+                } description: {
+                    Text(snapshot.employees.isEmpty
+                        ? "This HMRC database has 0 employee records for 2026–27."
+                        : "No employees match \"\(state.searchQuery)\".")
+                } actions: {
+                    if snapshot.employees.isEmpty {
+                        HStack(spacing: 10) {
+                            Button("Add Employee…") {
+                                state.showAddEmployeeSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button("Open Another DB…") {
+                                state.openHmrcDatabasePanel()
+                            }
+
+                            Button("Load Sample Company") {
+                                state.loadSampleCompany()
+                            }
+                        }
+                    } else {
+                        Button("Clear Filter") {
+                            state.searchQuery = ""
+                        }
+                    }
+                }
+            } else {
+                Table(sortedHmrcEmployees, selection: $state.selectedEmployeeTableId, sortOrder: $state.employeeSortOrder) {
+                    TableColumn("Name", value: \.fullName) { emp in
+                        Text(emp.fullName)
+                            .fontWeight(.medium)
+                    }
+
+                    TableColumn("Payroll ID", value: \.payrollId) { emp in
+                        Text(emp.payrollId)
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    .width(min: 80, ideal: 95)
+
+                    TableColumn("Tax Code", value: \.taxCode) { emp in
+                        Text(emp.w1m1 ? "\(emp.taxCode) X" : emp.taxCode)
+                            .font(.system(.body, design: .monospaced))
+                    }
+                    .width(min: 75, ideal: 90)
+
+                    TableColumn("NI", value: \.niLetter) { emp in
+                        Text(emp.niLetter)
+                            .font(.system(.body, design: .monospaced))
+                    }
+                    .width(36)
+
+                    TableColumn("YTD Pay", value: \.ytdPayPence) { emp in
+                        Text(MoneyFormat.gbp(emp.ytdPayPence))
+                            .monospacedDigit()
+                    }
+                    .alignment(.trailing)
+
+                    TableColumn("YTD Tax", value: \.ytdTaxPence) { emp in
+                        Text(MoneyFormat.gbp(emp.ytdTaxPence))
+                            .monospacedDigit()
+                    }
+                    .alignment(.trailing)
+
+                    TableColumn("YTD EE NI", value: \.ytdEeNiPence) { emp in
+                        Text(MoneyFormat.gbp(emp.ytdEeNiPence))
+                            .monospacedDigit()
+                    }
+                    .alignment(.trailing)
+                }
+                .tableStyle(.inset(alternatesRowBackgrounds: true))
+                .contextMenu(forSelectionType: ImportedEmployee.ID.self) { ids in
+                    if let id = ids.first,
+                       let emp = snapshot.employees.first(where: { $0.id == id }) {
+                        Button("Run Pay in Calculator") {
+                            state.loadEmployeeIntoCalculator(emp, navigateTo: .calculator)
+                        }
+                        Button("Preview Payslip") {
+                            state.loadEmployeeIntoCalculator(emp, navigateTo: .payslip)
+                        }
+                        Divider()
+                        Button("Save to Roster") {
+                            state.addSavedEmployee(SavedEmployee.fromImported(emp))
+                        }
+                    }
+                } primaryAction: { ids in
+                    if let id = ids.first,
+                       let emp = snapshot.employees.first(where: { $0.id == id }) {
+                        state.loadEmployeeIntoCalculator(emp, navigateTo: .calculator)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SavedEmployeeDetailInspector: View {
+    let employee: SavedEmployee
+    @ObservedObject var state: PayrollAppState
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(employee.fullName)
+                        .font(.title3.weight(.semibold))
+                    Text("\(employee.payrollId) · NINO \(employee.nino.isEmpty ? "—" : employee.nino)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                VStack(spacing: 8) {
+                    DetailLine(label: "Gross Pay", value: "\(MoneyFormat.gbp(employee.grossPayPence)) / \(employee.frequency == .monthly ? "mo" : "wk")", mono: false)
+                    DetailLine(label: "Tax Code", value: employee.taxCode + (employee.w1m1 ? " (W1/M1)" : ""), mono: true)
+                    DetailLine(label: "NI Category", value: employee.niCategory.rawValue, mono: true)
+                    DetailLine(label: "Director", value: employee.directorAnnual ? "Yes (Annual)" : "No", mono: false)
+                    DetailLine(label: "Student Loan", value: employee.studentLoan.label, mono: false)
+                    DetailLine(label: "Pension", value: employee.pensionScheme == .none ? "None" : "\(employee.pensionScheme.rawValue) (\(employee.pensionEeBps / 100)% / \(employee.pensionErBps / 100)%)", mono: false)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("2026–27 YEAR TO DATE")
+                        .font(.caption)
+                        .fontWeight(.medium)
+                        .tracking(0.6)
+                        .foregroundStyle(.secondary)
+
+                    LedgerRow(label: "Taxable Pay", amount: employee.ytdTaxablePayPence)
+                    LedgerRow(label: "Income Tax", amount: employee.ytdTaxPaidPence)
+                    LedgerRow(label: "Employee NI", amount: employee.ytdEeNiPence)
+                    LedgerRow(label: "Employer NI", amount: employee.ytdErNiPence)
+                }
+            }
+            .padding(20)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                VStack(spacing: 8) {
+                    Button("Run Pay in Calculator") {
+                        state.loadSavedEmployeeIntoCalculator(employee, navigateTo: .calculator)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .frame(maxWidth: .infinity)
+
+                    HStack(spacing: 8) {
+                        Button("Preview Payslip") {
+                            state.loadSavedEmployeeIntoCalculator(employee, navigateTo: .payslip)
+                        }
+                        .controlSize(.large)
+                        .frame(maxWidth: .infinity)
+
+                        Button("Delete", role: .destructive) {
+                            state.deleteSavedEmployee(id: employee.id)
+                        }
+                        .controlSize(.large)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .background(.bar)
+        }
+    }
+}
+
+private struct AddEmployeeSheet: View {
+    @ObservedObject var state: PayrollAppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section("Employee") {
+                    TextField("Full Name", text: $state.addEmployeeDraft.fullName, prompt: Text("e.g. Alex Carter"))
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Payroll ID", text: $state.addEmployeeDraft.payrollId, prompt: Text("EMP001"))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.body, design: .monospaced))
+                    TextField("NI Number (Optional)", text: $state.addEmployeeDraft.nino, prompt: Text("QQ123456C"))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.body, design: .monospaced))
+                }
+
+                Section("Pay & Tax Setup (2026–27)") {
+                    LabeledContent("Gross Pay") {
+                        HStack(spacing: 4) {
+                            Text("£")
+                                .foregroundStyle(.secondary)
+                            TextField("3500.00", text: $state.addEmployeeDraft.grossPayText)
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.trailing)
+                                .monospacedDigit()
+                                .frame(width: 112)
+                        }
+                    }
+
+                    Picker("Pay Frequency", selection: $state.addEmployeeDraft.frequency) {
+                        ForEach(PayFrequency.allCases) { freq in
+                            Text(freq.label).tag(freq)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    LabeledContent("Tax Code") {
+                        TextField("1257L", text: $state.addEmployeeDraft.taxCode)
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(.body, design: .monospaced))
+                            .frame(width: 96)
+                    }
+
+                    Toggle("Week 1 / Month 1 (Non-Cumulative)", isOn: $state.addEmployeeDraft.w1m1)
+
+                    Picker("NI Category", selection: $state.addEmployeeDraft.niCategory) {
+                        ForEach(NiCategory.allCases) { cat in
+                            Text(cat.displayTitle).tag(cat)
+                        }
+                    }
+
+                    Toggle("Director (Annual NI Method)", isOn: $state.addEmployeeDraft.directorAnnual)
+                }
+
+                Section("Loans & Pension") {
+                    Picker("Student Loan", selection: $state.addEmployeeDraft.studentLoan) {
+                        ForEach(StudentLoanPlan.allCases) { plan in
+                            Text(plan.label).tag(plan)
+                        }
+                    }
+
+                    Toggle("Postgraduate Loan (6%)", isOn: $state.addEmployeeDraft.postgradLoan)
+
+                    Picker("Workplace Pension", selection: $state.addEmployeeDraft.pensionScheme) {
+                        ForEach(PensionScheme.allCases) { scheme in
+                            Text(scheme.rawValue).tag(scheme)
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                Button("Add to Roster") {
+                    let draft = state.addEmployeeDraft
+                    let trimmedPid = draft.payrollId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let record = SavedEmployee(
+                        fullName: draft.fullName.trimmingCharacters(in: .whitespacesAndNewlines),
+                        payrollId: trimmedPid.isEmpty ? state.nextPayrollId() : trimmedPid,
+                        nino: draft.nino.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                        taxCode: draft.taxCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                        w1m1: draft.w1m1,
+                        niCategory: draft.niCategory,
+                        directorAnnual: draft.directorAnnual,
+                        studentLoan: draft.studentLoan,
+                        postgradLoan: draft.postgradLoan,
+                        frequency: draft.frequency,
+                        grossPayPence: draft.parsedGrossPence ?? 0,
+                        pensionScheme: draft.pensionScheme,
+                        pensionBasis: .qualifyingEarnings,
+                        pensionEeBps: draft.pensionScheme == .none ? 0 : 500,
+                        pensionErBps: draft.pensionScheme == .none ? 0 : 300
+                    )
+                    state.addSavedEmployee(record)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!state.addEmployeeDraft.canSave)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(.bar)
+        }
+        .frame(width: 460, height: 540)
     }
 }
 
@@ -1782,6 +2687,8 @@ struct PayslipWorkspaceView: View {
                     ScrollView([.horizontal, .vertical]) {
                         PayslipPaperView(
                             employer: state.employer,
+                            companyProfile: state.companyProfile,
+                            logoImage: state.companyLogoImage,
                             employee: state.employee,
                             input: state.currentPayslipInput,
                             result: result,
@@ -1849,6 +2756,8 @@ struct PayslipWorkspaceView: View {
 
 struct PayslipPaperView: View {
     let employer: FpsEmployerInfo
+    let companyProfile: CompanyProfile
+    let logoImage: NSImage?
     let employee: FpsEmployeeInfo
     let input: PayslipInput
     let result: PayslipResult
@@ -1856,34 +2765,60 @@ struct PayslipPaperView: View {
     let ytdTaxPence: Int64
     let ytdEeNiPence: Int64
 
-    private let britishSlate = Color(red: 0.078, green: 0.141, blue: 0.278) // #142447
-    private let netBandTint = Color(red: 0.969, green: 0.973, blue: 0.980)  // #F7F8FA
+    private var accentColor: Color {
+        companyProfile.accentColor
+    }
+
+    private var displayAddress: String {
+        let profileAddr = companyProfile.formattedAddress
+        if !profileAddr.isEmpty { return profileAddr }
+        return employer.addressLine.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private let netBandTint = Color(red: 0.969, green: 0.973, blue: 0.980) // #F7F8FA
     private let subtleRule = Color(white: 0.90)
     private let dividerRule = Color(white: 0.84)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            // Top 2.5pt deep British slate stationery rule
+            // Top 2.5pt branded stationery rule
             Rectangle()
-                .fill(britishSlate)
+                .fill(accentColor)
                 .frame(height: 2.5)
 
-            // Masthead
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(employer.employerName)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.black)
-                    Text("PAYE Ref \(employer.taxOfficeNumber)/\(employer.taxOfficeReference)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(Color(white: 0.38))
+            // Masthead (Optional Company Logo + Company Name/Address + Payslip Period)
+            HStack(alignment: .top, spacing: 14) {
+                HStack(alignment: .top, spacing: 12) {
+                    if let logoImage {
+                        Image(nsImage: logoImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 112, maxHeight: 38, alignment: .leading)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(employer.employerName)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.black)
+                        if !displayAddress.isEmpty {
+                            Text(displayAddress)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(Color(white: 0.42))
+                                .lineLimit(2)
+                        }
+                        Text("PAYE Ref \(employer.taxOfficeNumber)/\(employer.taxOfficeReference)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Color(white: 0.38))
+                    }
                 }
-                Spacer()
+
+                Spacer(minLength: 12)
+
                 VStack(alignment: .trailing, spacing: 3) {
                     Text("PAYSLIP")
                         .font(.system(size: 11, weight: .semibold))
                         .tracking(1.6)
-                        .foregroundStyle(britishSlate)
+                        .foregroundStyle(accentColor)
                     Text("Tax Year 2026–27 · \(input.frequency == .monthly ? "Month" : "Week") \(input.periodNumber)")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.black)
@@ -2010,8 +2945,8 @@ struct PayslipPaperView: View {
                         Text("NET PAY")
                             .font(.system(size: 10, weight: .semibold))
                             .tracking(1.4)
-                            .foregroundStyle(britishSlate)
-                        Text("Paid by bank transfer")
+                            .foregroundStyle(accentColor)
+                        Text(companyProfile.effectivePaymentMethodLabel)
                             .font(.system(size: 10.5))
                             .foregroundStyle(Color(white: 0.42))
                     }
@@ -2082,7 +3017,13 @@ struct PayslipPaperView: View {
             Spacer()
 
             // Quiet British Colophon
-            VStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
+                if let footerNote = companyProfile.effectiveFooterNote {
+                    Text(footerNote)
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(Color(white: 0.44))
+                        .lineLimit(2)
+                }
                 Rectangle().fill(subtleRule).frame(height: 0.5)
                 HStack {
                     Text("Strictly Private & Confidential")
@@ -2381,5 +3322,350 @@ private enum XmlSyntaxHighlighter {
             }
         }
         return hasDigit
+    }
+}
+
+// MARK: - 5. Company & Payslip Branding View (Sidebar Cmd+5 & macOS Settings Cmd+,)
+
+struct CompanyBrandingView: View {
+    @ObservedObject var state: PayrollAppState
+    let isSettingsWindow: Bool
+
+    private var customAccentColorBinding: Binding<Color> {
+        Binding(
+            get: { state.companyProfile.accentColor },
+            set: { newColor in
+                state.companyProfile.accentHex = AccentHexColor.hexString(from: newColor)
+            }
+        )
+    }
+
+    private var hasLogo: Bool {
+        state.companyLogoImage != nil || state.companyProfile.logoFilename != nil
+    }
+
+    var body: some View {
+        if isSettingsWindow {
+            HStack(spacing: 0) {
+                brandingForm
+                    .frame(minWidth: 420, maxWidth: .infinity)
+                Divider()
+                CompanyPayslipMiniPreview(state: state, showOpenPayslipFooter: false)
+                    .frame(width: 340)
+            }
+        } else {
+            brandingForm
+                .inspector(isPresented: $state.showInspector) {
+                    CompanyPayslipMiniPreview(state: state, showOpenPayslipFooter: true)
+                        .inspectorColumnWidth(min: 330, ideal: 370, max: 420)
+                }
+                .navigationTitle("Company")
+                .navigationSubtitle(state.companyProfile.companyName.isEmpty ? "Company & Payslip Branding" : state.companyProfile.companyName)
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            state.selectedSection = .payslip
+                        } label: {
+                            Label("Preview Payslip", systemImage: "doc.text")
+                        }
+                        .help("Open full A4 payslip preview (⌘3)")
+
+                        Button {
+                            state.showInspector.toggle()
+                        } label: {
+                            Label("Inspector", systemImage: "sidebar.trailing")
+                        }
+                        .help("Toggle Live Payslip Preview (⌥⌘I)")
+                    }
+                }
+        }
+    }
+
+    private var brandingForm: some View {
+        Form {
+            Section("Company Details") {
+                TextField("Company Name", text: $state.companyProfile.companyName, prompt: Text("Albion Precision Engineering Ltd"))
+                    .textFieldStyle(.roundedBorder)
+
+                TextField("PAYE Reference", text: $state.companyProfile.payeRef, prompt: Text("120/AB12345"))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+
+                TextField("Accounts Office Ref", text: $state.companyProfile.accountsOfficeRef, prompt: Text("120PA00012345"))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+
+                TextField("Address Line 1", text: $state.companyProfile.addressLine1, prompt: Text("14 St Ann's Square"))
+                    .textFieldStyle(.roundedBorder)
+
+                TextField("Address Line 2", text: $state.companyProfile.addressLine2, prompt: Text("Manchester"))
+                    .textFieldStyle(.roundedBorder)
+
+                TextField("Postcode", text: $state.companyProfile.postcode, prompt: Text("M2 7HQ"))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+            }
+
+            Section("Payslip Branding") {
+                VStack(alignment: .leading, spacing: 8) {
+                    LabeledContent("Company Logo") {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(state.companyLogoImage != nil ? Color.white : Color(nsColor: .controlBackgroundColor))
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+
+                                if let logo = state.companyLogoImage {
+                                    Image(nsImage: logo)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fit)
+                                        .padding(5)
+                                } else {
+                                    Image(systemName: "building.2")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .frame(width: 72, height: 40)
+
+                            Button("Choose Logo…") {
+                                state.chooseCompanyLogoPanel()
+                            }
+
+                            if hasLogo {
+                                Button("Remove") {
+                                    state.removeCompanyLogo()
+                                }
+                            }
+                        }
+                    }
+
+                    Text("PNG, JPEG, HEIC, TIFF, or PDF · Stored locally in Application Support.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    LabeledContent("Accent Rule Color") {
+                        HStack(spacing: 8) {
+                            ForEach(BrandAccentPreset.allCases) { preset in
+                                let isSelected = state.companyProfile.normalizedAccentHex == preset.hex
+                                Button {
+                                    state.companyProfile.accentHex = preset.hex
+                                } label: {
+                                    Circle()
+                                        .fill(preset.color)
+                                        .frame(width: 18, height: 18)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(Color.white, lineWidth: isSelected ? 2 : 0)
+                                                .padding(1)
+                                        )
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(
+                                                    isSelected ? preset.color : Color.primary.opacity(0.18),
+                                                    lineWidth: isSelected ? 1.5 : 0.5
+                                                )
+                                        )
+                                        .frame(width: 22, height: 22)
+                                }
+                                .buttonStyle(.plain)
+                                .help("\(preset.name) (\(preset.hex))")
+                                .accessibilityLabel("\(preset.name) accent colour")
+                            }
+
+                            Divider()
+                                .frame(height: 16)
+
+                            ColorPicker("Custom Accent Color", selection: customAccentColorBinding, supportsOpacity: false)
+                                .labelsHidden()
+                                .help("Choose a custom brand colour")
+
+                            Text(state.companyProfile.normalizedAccentHex)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 60, alignment: .trailing)
+                        }
+                    }
+
+                    Text("Applied to the payslip top rule and section headings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                TextField(
+                    "Payment Method Label",
+                    text: $state.companyProfile.paymentMethodLabel,
+                    prompt: Text("Bank transfer (BACS)")
+                )
+                .textFieldStyle(.roundedBorder)
+
+                TextField(
+                    "Payslip Footer Note",
+                    text: $state.companyProfile.payslipFooterNote,
+                    prompt: Text("Optional payroll contact email or note")
+                )
+                .textFieldStyle(.roundedBorder)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct CompanyPayslipMiniPreview: View {
+    @ObservedObject var state: PayrollAppState
+    let showOpenPayslipFooter: Bool
+
+    private var accentColor: Color {
+        state.companyProfile.accentColor
+    }
+
+    private var netPayText: String {
+        if let res = state.latestValidResult {
+            return MoneyFormat.gbp(res.netPayPence)
+        }
+        return "£2,600.14"
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("LIVE PAYSLIP HEADER")
+                    .font(.caption)
+                    .fontWeight(.medium)
+                    .tracking(0.6)
+                    .foregroundStyle(.secondary)
+
+                // Branded paper-white mini preview on desk backing
+                VStack(alignment: .leading, spacing: 14) {
+                    Rectangle()
+                        .fill(accentColor)
+                        .frame(height: 2.5)
+
+                    HStack(alignment: .top, spacing: 10) {
+                        HStack(alignment: .top, spacing: 8) {
+                            if let logo = state.companyLogoImage {
+                                Image(nsImage: logo)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(maxWidth: 68, maxHeight: 28, alignment: .leading)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(state.companyProfile.companyName.isEmpty ? "Example Employer Ltd" : state.companyProfile.companyName)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.black)
+                                    .lineLimit(2)
+
+                                if !state.companyProfile.formattedAddress.isEmpty {
+                                    Text(state.companyProfile.formattedAddress)
+                                        .font(.system(size: 8.5))
+                                        .foregroundStyle(Color(white: 0.42))
+                                        .lineLimit(2)
+                                }
+
+                                let paye = state.companyProfile.payeRef.trimmingCharacters(in: .whitespacesAndNewlines)
+                                Text("PAYE Ref \(paye.isEmpty ? "120/AB12345" : paye)")
+                                    .font(.system(size: 8.5, design: .monospaced))
+                                    .foregroundStyle(Color(white: 0.38))
+                            }
+                        }
+
+                        Spacer(minLength: 6)
+
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("PAYSLIP")
+                                .font(.system(size: 9, weight: .semibold))
+                                .tracking(1.2)
+                                .foregroundStyle(accentColor)
+                            Text("2026–27 · \(state.frequency.periodUnitName) \(state.periodNumber)")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundStyle(.black)
+                            Text(state.employee.paymentDate)
+                                .font(.system(size: 8.5))
+                                .foregroundStyle(Color(white: 0.42))
+                        }
+                    }
+
+                    Rectangle()
+                        .fill(Color.black)
+                        .frame(height: 0.75)
+
+                    // Mini Net Pay Band
+                    VStack(spacing: 0) {
+                        Rectangle().fill(Color.black).frame(height: 1)
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text("NET PAY")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .tracking(1.1)
+                                    .foregroundStyle(accentColor)
+                                Text(state.companyProfile.effectivePaymentMethodLabel)
+                                    .font(.system(size: 8.5))
+                                    .foregroundStyle(Color(white: 0.42))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            Text(netPayText)
+                                .font(.system(size: 16, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.black)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(Color(red: 0.969, green: 0.973, blue: 0.980))
+                        Rectangle().fill(Color.black).frame(height: 1)
+                    }
+
+                    // Mini Colophon
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let note = state.companyProfile.effectiveFooterNote {
+                            Text(note)
+                                .font(.system(size: 8))
+                                .foregroundStyle(Color(white: 0.44))
+                                .lineLimit(2)
+                        }
+                        Rectangle().fill(Color(white: 0.90)).frame(height: 0.5)
+                        Text("Strictly Private & Confidential")
+                            .font(.system(size: 7.5, weight: .medium))
+                            .foregroundStyle(Color(white: 0.50))
+                    }
+                }
+                .padding(18)
+                .background(Color.white)
+                .environment(\.colorScheme, .light)
+                .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                .shadow(color: .black.opacity(0.07), radius: 10, y: 4)
+
+                Text("Changes save automatically to Application Support and update all future PDF payslips. HMRC files in ~/HMRC/ are never modified.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(20)
+        }
+        .background(Color(nsColor: .underPageBackgroundColor))
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if showOpenPayslipFooter {
+                VStack(spacing: 0) {
+                    Divider()
+                    Button("Preview Full Payslip") {
+                        state.selectedSection = .payslip
+                    }
+                    .controlSize(.large)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .background(.bar)
+            }
+        }
     }
 }

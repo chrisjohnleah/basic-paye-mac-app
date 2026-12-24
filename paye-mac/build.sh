@@ -65,6 +65,7 @@ swiftc \
     "$SOURCES_DIR/PayrollEngine.swift" \
     "$SOURCES_DIR/HmrcImporter.swift" \
     "$SOURCES_DIR/RtiXmlGenerator.swift" \
+    "$SOURCES_DIR/CompanyProfileStore.swift" \
     "$SOURCES_DIR/AppViews.swift" \
     "$SOURCES_DIR/MainApp.swift" \
     -o "$WORK_DIR/$BIN_NAME"

@@ -52,7 +52,7 @@ public enum TaxRegion: String, Equatable, Hashable, Sendable, CaseIterable {
     }
 }
 
-public enum PayFrequency: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+public enum PayFrequency: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable, Codable {
     case monthly = "Monthly"
     case weekly = "Weekly"
 
@@ -82,7 +82,7 @@ public enum PayFrequency: String, Equatable, Hashable, Sendable, CaseIterable, I
     public var label: String { rawValue }
 }
 
-public enum NiCategory: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+public enum NiCategory: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable, Codable {
     case A, B, C, H, J, M, V, X
 
     public var id: String { rawValue }
@@ -109,7 +109,7 @@ public enum NiCategory: String, Equatable, Hashable, Sendable, CaseIterable, Ide
     }
 }
 
-public enum StudentLoanPlan: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+public enum StudentLoanPlan: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable, Codable {
     case none = "None"
     case plan1 = "Plan 1"
     case plan2 = "Plan 2"
@@ -166,7 +166,7 @@ public enum StudentLoanPlan: String, Equatable, Hashable, Sendable, CaseIterable
     }
 }
 
-public enum PensionScheme: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+public enum PensionScheme: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable, Codable {
     case none = "None"
     case reliefAtSource = "Relief at Source"
     case netPay = "Net Pay"
@@ -174,7 +174,7 @@ public enum PensionScheme: String, Equatable, Hashable, Sendable, CaseIterable, 
     public var id: String { rawValue }
 }
 
-public enum PensionBasis: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+public enum PensionBasis: String, Equatable, Hashable, Sendable, CaseIterable, Identifiable, Codable {
     case qualifyingEarnings = "Qualifying Earnings"
     case totalPay = "Total Pay"
 

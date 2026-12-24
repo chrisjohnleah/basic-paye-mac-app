@@ -42,6 +42,11 @@ struct BasicPAYENativeApp: App {
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(state.latestValidResult == nil)
+
+                Button("Export All Payslips PDF…") {
+                    state.exportAllPayslipsPdf()
+                }
+                .disabled(!state.canBatchExportPayslips)
             }
 
             CommandGroup(after: .newItem) {
@@ -74,6 +79,11 @@ struct BasicPAYENativeApp: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
             }
+        }
+
+        Settings {
+            CompanyBrandingView(state: state, isSettingsWindow: true)
+                .frame(minWidth: 780, idealWidth: 840, minHeight: 500, idealHeight: 560)
         }
     }
 }
@@ -122,6 +132,7 @@ struct PayrollSelfTest {
         testReadOnlySyntheticHmrcDatabase()
         testSampleCompany()
         testRtiFpsXmlGeneration()
+        testCompanyProfileAndRosterPersistence()
 
         print("----------------------------------------------")
         print("Result: \(passed) checks passed, \(failed) failed.")
@@ -449,6 +460,142 @@ struct PayrollSelfTest {
             check(RtiXmlGenerator.validateWellFormed(xml), "XML parses cleanly via XMLParser")
         } catch {
             check(false, "RTI XML test threw: \(error)")
+        }
+    }
+
+    private mutating func testCompanyProfileAndRosterPersistence() {
+        // 1. Accent hex parsing & presets
+        for preset in BrandAccentPreset.allCases {
+            checkEqual(AccentHexColor.normalizeHex(preset.hex), preset.hex, "Accent preset \(preset.name) normalizes cleanly")
+            check(AccentHexColor.parseRGB(preset.hex) != nil, "Accent preset \(preset.name) parses to RGB")
+        }
+        checkEqual(AccentHexColor.normalizeHex("14532d"), "#14532D", "Hex normalization adds # and uppercases")
+        checkEqual(AccentHexColor.parseRGB("#142447")?.red ?? -1, 0x14 / 255.0, "Deep Slate red component")
+        checkEqual(AccentHexColor.parseRGB("invalid"), nil, "Invalid accent hex returns nil")
+        checkEqual(AccentHexColor.normalizeHex("#12345"), nil, "Short accent hex returns nil")
+
+        // 2. Isolated /tmp persistence directory (never touches ~/Library/Application Support or ~/HMRC)
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paye-mac-profile-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = CompanyProfileStore(baseDirectory: tmpDir)
+
+        do {
+            // CompanyProfile JSON round-trip
+            var profile = CompanyProfile(
+                companyName: "Northbridge Tooling Ltd",
+                payeRef: "120/NT99887",
+                accountsOfficeRef: "120PA00099887",
+                addressLine1: "42 King Street",
+                addressLine2: "Leeds",
+                postcode: "LS1 2HL",
+                paymentMethodLabel: "Faster Payments (BACS)",
+                payslipFooterNote: "Payroll enquiries: payroll@northbridge.example",
+                accentHex: BrandAccentPreset.forest.hex,
+                logoFilename: nil
+            )
+            try store.saveProfile(profile)
+
+            let reloadedStore = CompanyProfileStore(baseDirectory: tmpDir)
+            let loadedProfile = reloadedStore.loadProfile()
+            checkEqual(loadedProfile, profile, "CompanyProfile JSON round-trip exact match")
+            checkEqual(loadedProfile.formattedAddress, "42 King Street, Leeds, LS1 2HL", "CompanyProfile formatted address")
+            checkEqual(loadedProfile.toFpsEmployerInfo().taxOfficeNumber, "120", "CompanyProfile PAYE office number")
+            checkEqual(loadedProfile.toFpsEmployerInfo().taxOfficeReference, "NT99887", "CompanyProfile PAYE reference")
+
+            // Logo import & remove round-trip (minimal valid 1x1 PNG in /tmp)
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: 2,
+                pixelsHigh: 2,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )!
+            let pngData = rep.representation(using: .png, properties: [:])!
+            let srcLogoUrl = tmpDir.appendingPathComponent("source-brand.png")
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            try pngData.write(to: srcLogoUrl)
+
+            let copiedUrl = try store.importLogo(from: srcLogoUrl, into: &profile)
+            checkEqual(profile.logoFilename, "company-logo.png", "Logo filename stored as company-logo.png")
+            check(FileManager.default.fileExists(atPath: copiedUrl.path), "Imported logo exists in store directory")
+            checkEqual(reloadedStore.loadProfile().logoFilename, "company-logo.png", "Logo filename persisted to profile JSON")
+            checkEqual(reloadedStore.loadLogoData(for: profile), pngData, "Imported logo bytes match source PNG")
+
+            // Unsupported format rejected cleanly
+            let badFileUrl = tmpDir.appendingPathComponent("notes.txt")
+            try Data("hello".utf8).write(to: badFileUrl)
+            var rejectedBadLogo = false
+            do {
+                _ = try store.importLogo(from: badFileUrl, into: &profile)
+            } catch {
+                rejectedBadLogo = true
+            }
+            check(rejectedBadLogo, "Unsupported logo extension rejected")
+
+            // Remove logo cleans up file & clears filename
+            try store.removeLogo(from: &profile)
+            checkEqual(profile.logoFilename, nil, "Removed logo clears logoFilename")
+            check(!FileManager.default.fileExists(atPath: copiedUrl.path), "Removed logo file deleted from store")
+            checkEqual(reloadedStore.loadLogoData(for: profile), nil, "Removed logo returns nil data")
+
+            // SavedEmployee CRUD + JSON round-trip
+            var emp = SavedEmployee(
+                fullName: "Ms Hannah Patel",
+                payrollId: "EMP042",
+                nino: "JK123456A",
+                taxCode: "S1257L",
+                w1m1: false,
+                niCategory: .A,
+                directorAnnual: true,
+                studentLoan: .plan4,
+                postgradLoan: true,
+                frequency: .monthly,
+                grossPayPence: 480_000,
+                pensionScheme: .netPay,
+                pensionBasis: .totalPay,
+                pensionEeBps: 600,
+                pensionErBps: 400,
+                ytdTaxablePayPence: 960_000,
+                ytdTaxPaidPence: 192_000,
+                ytdNiPayPence: 960_000,
+                ytdEeNiPence: 45_000,
+                ytdErNiPence: 120_000
+            )
+            let afterSave = try store.save(emp)
+            checkEqual(afterSave.count, 1, "Roster count == 1 after save")
+            checkEqual(reloadedStore.loadRoster().first, emp, "SavedEmployee JSON round-trip exact match")
+
+            // Update existing SavedEmployee by ID
+            emp.grossPayPence = 500_000
+            let afterUpdate = try store.save(emp)
+            checkEqual(afterUpdate.count, 1, "Roster count remains 1 on update")
+            checkEqual(reloadedStore.loadRoster().first?.grossPayPence, 500_000, "Updated grossPayPence persisted")
+
+            // Import from HMRC snapshot merges cleanly
+            let afterImport = try store.importFromHmrcSnapshot(SampleCompany.snapshot())
+            checkEqual(afterImport.count, 4, "Roster count == 4 after importing 3 sample employees")
+            let afterReimport = try store.importFromHmrcSnapshot(SampleCompany.snapshot())
+            checkEqual(afterReimport.count, 4, "Re-importing HMRC snapshot merges by payrollId without duplicates")
+
+            // Delete employee by ID
+            let afterDelete = try store.delete(id: emp.id)
+            checkEqual(afterDelete.count, 3, "Roster count == 3 after delete")
+            check(!reloadedStore.loadRoster().contains(where: { $0.id == emp.id }), "Deleted employee removed from disk")
+
+            // SessionSnapshot JSON round-trip
+            let firstId = afterDelete.first?.id
+            let session = SessionSnapshot(lastPayDate: "2026-06-30", lastPeriodNumber: 3, lastSelectedEmployeeId: firstId)
+            try store.saveSession(session)
+            checkEqual(reloadedStore.loadSession(), session, "SessionSnapshot JSON round-trip exact match")
+        } catch {
+            check(false, "CompanyProfileStore persistence test threw: \(error)")
         }
     }
 }
