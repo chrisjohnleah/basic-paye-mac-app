@@ -1,0 +1,162 @@
+/// Entrypoint for Basic PAYE Native (`paye_native.main`).
+/// Supports:
+/// - `--demo-check`       : headless verification of calc, read-only importer, and FPS XML preview
+/// - `--db-path <path>`   : override default HMRC `sqlite3.db` path
+/// - (no flags)           : launch native Apple Silicon Metal GUI via `pkg/ui`
+namespace paye_native
+
+priv fn default_hmrc_db_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => "${home}/HMRC/payetools-rti/sqlite3.db"
+        .None => "sqlite3.db"
+    }
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let wrote = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = wrote
+}
+
+priv fn run_demo_check(db_path: str, explicit_db_path: bool) -> u8 needs { std.sys.Host } {
+    write_line("=== Basic PAYE Native — 2026–27 Demo Check ===")
+
+    // 1. Verify HMRC £3,500.00/mo 1257L Cat A Plan 2 5%/3% RAS worked example
+    let input = PayslipInput {
+        gross_pay_pence: 350000
+        frequency: .Monthly
+        period_number: 1
+        tax_code: "1257L"
+        w1m1: false
+        ni_category: .A
+        student_loan: .Plan2
+        postgrad_loan: false
+        pension_scheme: .ReliefAtSource
+        pension_basis: .QualifyingEarnings
+        pension_ee_bps: 500
+        pension_er_bps: 300
+    }
+    let result_opt: Option<PayslipResult> = try {
+        .Some(calculate_payslip(input)?)
+    } catch {
+        CalcError.InvalidTaxCode => {
+            write_line("FAIL: InvalidTaxCode on 1257L")
+            .None
+        }
+        CalcError.InvalidPeriod => {
+            write_line("FAIL: InvalidPeriod")
+            .None
+        }
+    }
+    let .Some(res) = result_opt else { return 1u8 }
+
+    write_line("[1/3] 2026–27 Payslip Calculation (£3,500.00/mo, 1257L, Cat A, Plan 2, 5%/3% RAS)")
+    write_line("  Gross Pay:          ${format_pence(res.gross_pay_pence)}")
+    write_line("  PAYE Income Tax:    ${format_pence(res.paye_tax_pence)}")
+    write_line("  Employee NI (A):    ${format_pence(res.employee_ni_pence)}")
+    write_line("  Student Loan (P2):  ${format_pence(res.student_loan_pence)}")
+    write_line("  Pension EE Cash:    ${format_pence(res.pension_ee_cash_pence)} (gross ${format_pence(res.pension_ee_gross_pence)}, relief ${format_pence(res.pension_relief_pence)})")
+    write_line("  Net Take-Home Pay:  ${format_pence(res.net_pay_pence)}")
+    write_line("  Employer NI:        ${format_pence(res.employer_ni_pence)}")
+    write_line("  Employer Pension:   ${format_pence(res.pension_er_pence)}")
+    write_line("  Total ER Cost:      ${format_pence(res.total_employer_cost_pence)}")
+
+    if res.paye_tax_pence != 49050
+        || res.employee_ni_pence != 19616
+        || res.employer_ni_pence != 46245
+        || res.student_loan_pence != 9400
+        || res.pension_ee_cash_pence != 11920
+        || res.pension_er_pence != 8940
+        || res.net_pay_pence != 260014
+        || res.total_employer_cost_pence != 405185
+    {
+        write_line("FAIL: worked example figures did not match HMRC 2026–27 expected pence")
+        return 1u8
+    }
+
+    // 2. Read-only HMRC sqlite3.db importer check
+    write_line("[2/3] Read-Only HMRC sqlite3.db Importer (${db_path})")
+    let db_exists = try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }
+    if db_exists {
+        let imp_ok = try {
+            let snap = import_hmrc_db(db_path)?
+            write_line("  read_only:          ${if snap.read_only { "true" } else { "false" }}")
+            write_line("  employers:          ${snap.employers.len()}")
+            write_line("  employees:          ${snap.employees.len()}")
+            snap.read_only
+        } catch {
+            ImportError.OpenFailed { detail } => {
+                write_line("FAIL: OpenFailed: $detail")
+                false
+            }
+            ImportError.QueryFailed { detail } => {
+                write_line("FAIL: QueryFailed: $detail")
+                false
+            }
+        }
+        if !imp_ok { return 1u8 }
+    } else if explicit_db_path {
+        write_line("FAIL: requested --db-path does not exist: ${db_path}")
+        return 1u8
+    } else {
+        write_line("  SKIP: default HMRC sqlite3.db not present on this machine")
+    }
+
+    // 3. GovTalk v2.0 FPS XML Preview check
+    let xml_out = render_fps_preview_xml(FpsEmployerInfo {}, FpsEmployeeInfo {}, input, res)
+    let lines = xml_out.lines()
+    write_line("[3/3] RTI FPS XML Preview (${FPS_NAMESPACE_2026_27}, schema ${FPS_SCHEMA_VERSION_2026_27})")
+    write_line("  Lines / bytes:      ${lines.len()} / ${xml_out.len()}")
+    if !xml_out.contains(FPS_NAMESPACE_2026_27)
+        || !xml_out.contains(FPS_SCHEMA_VERSION_2026_27)
+        || !xml_out.contains(PREVIEW_VENDOR_ID)
+    {
+        write_line("FAIL: FPS XML preview missing expected namespace, schema version, or preview VendorID")
+        return 1u8
+    }
+    write_line("  VendorID:           ${PREVIEW_VENDOR_ID} (${PREVIEW_VENDOR_NOTE})")
+    write_line("PASS: all --demo-check stages succeeded")
+    0u8
+}
+
+priv fn parse_cli(args: Vec<str>) -> (bool, str, bool) needs { std.sys.Env } {
+    let demo_check = false
+    let db_path = default_hmrc_db_path()
+    let explicit_db = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--demo-check" {
+            demo_check = true
+        } else if a == "--db-path" && i + 1u64 < args.len() {
+            i += 1u64
+            db_path = args[i].clone()
+            explicit_db = true
+        } else if a.starts_with("--db-path=") {
+            db_path = a[10..a.len()].clone()
+            explicit_db = true
+        }
+        i += 1u64
+    }
+    (demo_check, db_path, explicit_db)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let (demo_check, db_path, explicit_db) = parse_cli(args)
+        if demo_check {
+            return run_demo_check(db_path, explicit_db)
+        }
+        let state = new_app_state(db_path)
+        provide { ui.WindowHost } {
+            ui.run(
+                APP_WINDOW_TITLE,
+                APP_WINDOW_W,
+                APP_WINDOW_H,
+                move state,
+                app_draw,
+                app_on,
+            )
+        }
+    }
+}

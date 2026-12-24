@@ -1,0 +1,520 @@
+namespace paye_native
+
+// ============================================================================
+// 1. Tax Code Parsing & 2026-27 PAYE Income Tax Tests
+// ============================================================================
+
+test "parse all 2026-27 UK tax codes" {
+    let c1 = parse_tax_code("1257L", false)?
+    assert c1 == TaxCode { tax_region: .RUK, kind: .StandardAllowance(1257), w1m1: false }
+
+    let c2 = parse_tax_code("S1257L", false)?
+    assert c2 == TaxCode { tax_region: .Scotland, kind: .StandardAllowance(1257), w1m1: false }
+
+    let c3 = parse_tax_code("C1257L", false)?
+    assert c3 == TaxCode { tax_region: .Wales, kind: .StandardAllowance(1257), w1m1: false }
+
+    let c4 = parse_tax_code("1383M", false)?
+    assert c4 == TaxCode { tax_region: .RUK, kind: .StandardAllowance(1383), w1m1: false }
+
+    let c5 = parse_tax_code("1131N", false)?
+    assert c5 == TaxCode { tax_region: .RUK, kind: .StandardAllowance(1131), w1m1: false }
+
+    let br = parse_tax_code("BR", false)?
+    assert br == TaxCode { tax_region: .RUK, kind: .FlatRate(20), w1m1: false }
+
+    let sbr = parse_tax_code("SBR", false)?
+    assert sbr == TaxCode { tax_region: .Scotland, kind: .FlatRate(20), w1m1: false }
+
+    let cbr = parse_tax_code("CBR", false)?
+    assert cbr == TaxCode { tax_region: .Wales, kind: .FlatRate(20), w1m1: false }
+
+    let d0 = parse_tax_code("D0", false)?
+    assert d0 == TaxCode { tax_region: .RUK, kind: .FlatRate(40), w1m1: false }
+
+    let d1 = parse_tax_code("D1", false)?
+    assert d1 == TaxCode { tax_region: .RUK, kind: .FlatRate(45), w1m1: false }
+
+    let sd0 = parse_tax_code("SD0", false)?
+    assert sd0 == TaxCode { tax_region: .Scotland, kind: .FlatRate(21), w1m1: false }
+
+    let sd1 = parse_tax_code("SD1", false)?
+    assert sd1 == TaxCode { tax_region: .Scotland, kind: .FlatRate(42), w1m1: false }
+
+    let sd2 = parse_tax_code("SD2", false)?
+    assert sd2 == TaxCode { tax_region: .Scotland, kind: .FlatRate(45), w1m1: false }
+
+    let sd3 = parse_tax_code("SD3", false)?
+    assert sd3 == TaxCode { tax_region: .Scotland, kind: .FlatRate(48), w1m1: false }
+
+    let zt = parse_tax_code("0T", false)?
+    assert zt == TaxCode { tax_region: .RUK, kind: .ZeroAllowance, w1m1: false }
+
+    let nt = parse_tax_code("NT", false)?
+    assert nt == TaxCode { tax_region: .RUK, kind: .NoTax, w1m1: false }
+
+    let k = parse_tax_code("K500", false)?
+    assert k == TaxCode { tax_region: .RUK, kind: .KCode(500), w1m1: false }
+
+    let sk = parse_tax_code("SK425", false)?
+    assert sk == TaxCode { tax_region: .Scotland, kind: .KCode(425), w1m1: false }
+
+    let ck = parse_tax_code("CK100", true)?
+    assert ck == TaxCode { tax_region: .Wales, kind: .KCode(100), w1m1: true }
+
+    let w1 = parse_tax_code("1257L W1", false)?
+    assert w1.w1m1 == true
+}
+
+test "hmrc worked example paye 3500 monthly 1257L rUK equals 490.50 per month and 5886.00 annual" {
+    let code = parse_tax_code("1257L", false)?
+    let ytd_pay: i64 = 0
+    let ytd_tax: i64 = 0
+
+    for month in 1..=12 {
+        let res = calculate_paye(code, .Monthly, month.to_i64(), 350_000, ytd_pay, ytd_tax)?
+        assert res.tax_due_pence == 49_050
+        assert res.capped_by_regulatory_limit == false
+        ytd_pay += 350_000
+        ytd_tax += res.tax_due_pence
+    }
+
+    assert ytd_tax == 588_600
+}
+
+test "scotland srit 2026-27 all 6 progressive bands" {
+    // Annual taxable £130,000 above £12,570 allowance -> Gross £142,570/yr.
+    // Month 12 cumulative with ytd=0 gives full annual tax:
+    // 19% on £2,827 = £537.13 (53_713p)
+    // 20% on (£14,921 - £2,827 = £12,094) = £2,418.80 (241_880p)
+    // 21% on (£31,092 - £14,921 = £16,171) = £3,395.91 (339_591p)
+    // 42% on (£62,430 - £31,092 = £31,338) = £13,161.96 (1_316_196p)
+    // 45% on (£125,140 - £62,430 = £62,710) = £28,219.50 (2_821_950p)
+    // 48% on (£130,000 - £125,140 = £4,860) = £2,332.80 (233_280p)
+    // Total = £50,066.10 = 5_006_610p
+    let code = parse_tax_code("S1257L", false)?
+    let res = calculate_paye(code, .Monthly, 12, 14_257_000, 0, 0)?
+    assert res.tax_due_pence == 5_006_610
+    assert res.capped_by_regulatory_limit == false
+}
+
+test "paye cumulative refund vs w1m1 non-cumulative and 50 percent regulatory cap" {
+    let code = parse_tax_code("1257L", false)?
+    // Month 1: paid £3,500 -> tax £490.50. Month 2: paid £0 -> cumulative tax drops -> refund!
+    let m1 = calculate_paye(code, .Monthly, 1, 350_000, 0, 0)?
+    assert m1.tax_due_pence == 49_050
+    let m2 = calculate_paye(code, .Monthly, 2, 0, 350_000, 49_050)?
+    assert m2.tax_due_pence < 0
+
+    // Same on W1/M1 non-cumulative: Month 2 with £0 gives £0 (no refund).
+    let w1_code = parse_tax_code("1257L", true)?
+    let m2_w1 = calculate_paye(w1_code, .Monthly, 2, 0, 350_000, 49_050)?
+    assert m2_w1.tax_due_pence == 0
+
+    // Large K code triggers 50% regulatory override cap:
+    // K5000 adds £50,000/yr (£4,166.67/mo). On £1,000.00 pay, uncapped tax exceeds £500 -> capped at £500.00!
+    let k_code = parse_tax_code("K5000", false)?
+    let k_res = calculate_paye(k_code, .Monthly, 1, 100_000, 0, 0)?
+    assert k_res.capped_by_regulatory_limit == true
+    assert k_res.tax_due_pence == 50_000
+}
+
+test "paye weekly period and flat codes" {
+    // £1,000/wk on BR -> 20% = £200.00
+    let br = parse_tax_code("BR", false)?
+    let r_br = calculate_paye(br, .Weekly, 10, 100_000, 900_000, 180_000)?
+    assert r_br.tax_due_pence == 20_000
+
+    // NT always 0
+    let nt = parse_tax_code("NT", false)?
+    let r_nt = calculate_paye(nt, .Monthly, 1, 500_000, 0, 0)?
+    assert r_nt.tax_due_pence == 0
+
+    // SD3 = 48% on £1,000 = £480.00
+    let sd3 = parse_tax_code("SD3", false)?
+    let r_sd3 = calculate_paye(sd3, .Monthly, 1, 100_000, 0, 0)?
+    assert r_sd3.tax_due_pence == 48_000
+}
+
+// ============================================================================
+// 2. Class 1 National Insurance 2026-27 Tests
+// ============================================================================
+
+test "hmrc worked example ni cat a 3500 monthly equals 196.16 ee and 462.45 er" {
+    let ni = calculate_ni(.A, .Monthly, 350_000)
+    assert ni.employee_ni_pence == 19_616
+    assert ni.employer_ni_pence == 46_245
+    assert ni.at_lel_pence == 55_900
+    assert ni.lel_to_pt_pence == 48_900
+    assert ni.pt_to_uel_pence == 245_200
+}
+
+test "ni sscr reg 12 half-penny rounding boundary" {
+    // Disregard half-penny or less (0.5000p -> 0p, 0.5001p -> 1p)
+    assert round_ni_reg12(5_000) == 0
+    assert round_ni_reg12(5_001) == 1
+    assert round_ni_reg12(15_000) == 1
+    assert round_ni_reg12(15_001) == 2
+}
+
+test "ni all categories M H V C B J X and above UEL" {
+    // Cat M/H/V at £3,500/mo (below UST £4,189): EE £196.16, ER £0.00
+    let m = calculate_ni(.M, .Monthly, 350_000)
+    assert m.employee_ni_pence == 19_616
+    assert m.employer_ni_pence == 0
+    assert calculate_ni(.H, .Monthly, 350_000) == m
+    assert calculate_ni(.V, .Monthly, 350_000) == m
+
+    // Cat M at £5,000/mo (above UST £4,189):
+    // EE = 8% * (4189 - 1048 = 3141) + 2% * (5000 - 4189 = 811) = £251.28 + £16.22 = £267.50 (26_750p)
+    // ER = 15% * (5000 - 4189 = 811) = £121.65 (12_165p)
+    let m_hi = calculate_ni(.M, .Monthly, 500_000)
+    assert m_hi.employee_ni_pence == 26_750
+    assert m_hi.employer_ni_pence == 12_165
+
+    // Cat C: EE 0, ER 15% above ST
+    let c = calculate_ni(.C, .Monthly, 350_000)
+    assert c.employee_ni_pence == 0
+    assert c.employer_ni_pence == 46_245
+
+    // Cat B: EE 1.85% on £2,452 = £45.362 -> reg 12 rounds to £45.36 (4_536p)
+    let b = calculate_ni(.B, .Monthly, 350_000)
+    assert b.employee_ni_pence == 4_536
+    assert b.employer_ni_pence == 46_245
+
+    // Cat J: EE 2% on £2,452 = £49.04 (4_904p)
+    let j = calculate_ni(.J, .Monthly, 350_000)
+    assert j.employee_ni_pence == 4_904
+    assert j.employer_ni_pence == 46_245
+
+    // Cat X: 0 / 0
+    let x = calculate_ni(.X, .Monthly, 350_000)
+    assert x.employee_ni_pence == 0
+    assert x.employer_ni_pence == 0
+}
+
+test "director annual ni method AN across cumulative periods" {
+    // Annual PT = £12,570, ST = £5,000, UEL = £50,270.
+    // Month 1: £4,000 -> below ST (£5,000) and PT (£12,570) => EE £0, ER £0.
+    let d1 = calculate_director_annual_ni(.A, 400_000, 0, 0, 0)
+    assert d1.employee_ni_pence == 0
+    assert d1.employer_ni_pence == 0
+
+    // Month 2: another £4,000 -> YTD £8,000 -> above ST by £3,000 -> ER 15% = £450.00, EE still £0.
+    let d2 = calculate_director_annual_ni(.A, 400_000, 400_000, 0, 0)
+    assert d2.employee_ni_pence == 0
+    assert d2.employer_ni_pence == 45_000
+
+    // Month 3: another £6,000 -> YTD £14,000 -> EE 8% * (14000 - 12570 = 1430) = £114.40.
+    // ER cumulative = 15% * (14000 - 5000 = 9000) = £1,350.00 -> period ER = £900.00.
+    let d3 = calculate_director_annual_ni(.A, 600_000, 800_000, 0, 45_000)
+    assert d3.employee_ni_pence == 11_440
+    assert d3.employer_ni_pence == 90_000
+}
+
+// ============================================================================
+// 3. Student Loans, Postgrad Loan & Workplace Pension Tests
+// ============================================================================
+
+test "hmrc worked example student loan plan 2 3500 monthly equals 94.00 floored" {
+    // (£3,500.00 - £2,448.75) * 9% = £94.6125 -> floored to £94.00 (9_400p)
+    assert calculate_student_loan(.Plan2, .Monthly, 350_000) == 9_400
+
+    // Other plans at £3,500/mo:
+    // Plan 1: (3500.00 - 2241.66 = 1258.34) * 9% = £113.2506 -> £113.00
+    assert calculate_student_loan(.Plan1, .Monthly, 350_000) == 11_300
+    // Plan 4: (3500.00 - 2816.25 = 683.75) * 9% = £61.5375 -> £61.00
+    assert calculate_student_loan(.Plan4, .Monthly, 350_000) == 6_100
+    // Plan 5: (3500.00 - 2083.33 = 1416.67) * 9% = £127.5003 -> £127.00
+    assert calculate_student_loan(.Plan5, .Monthly, 350_000) == 12_700
+    // Postgrad: (3500.00 - 1750.00 = 1750.00) * 6% = £105.00
+    assert calculate_postgrad_loan(true, .Monthly, 350_000) == 10_500
+    assert calculate_postgrad_loan(false, .Monthly, 350_000) == 0
+
+    // Weekly Plan 2 at £700/wk: (700.00 - 565.09 = 134.91) * 9% = £12.1419 -> £12.00
+    assert calculate_student_loan(.Plan2, .Weekly, 70_000) == 1_200
+}
+
+test "hmrc worked example pension 3500 monthly 5pc ee 3pc er relief at source" {
+    let pen = calculate_pension(.ReliefAtSource, .QualifyingEarnings, .Monthly, 350_000, 500, 300)
+    assert pen.qualifying_earnings_pence == 298_000
+    assert pen.employee_gross_pence == 14_900
+    assert pen.employee_cash_pence == 11_920
+    assert pen.basic_rate_relief_pence == 2_980
+    assert pen.employer_pence == 8_940
+}
+
+test "full payslip worked example and net-pay pension tax reduction" {
+    let ras = calculate_payslip(PayslipInput {
+        gross_pay_pence: 350_000,
+        frequency: .Monthly,
+        period_number: 1,
+        tax_code: "1257L",
+        ni_category: .A,
+        student_loan: .Plan2,
+        postgrad_loan: false,
+        pension_scheme: .ReliefAtSource,
+        pension_ee_bps: 500,
+        pension_er_bps: 300,
+    })?
+
+    assert ras.paye_tax_pence == 49_050
+    assert ras.employee_ni_pence == 19_616
+    assert ras.employer_ni_pence == 46_245
+    assert ras.student_loan_pence == 9_400
+    assert ras.pension_ee_cash_pence == 11_920
+    assert ras.pension_relief_pence == 2_980
+    assert ras.pension_er_pence == 8_940
+    assert ras.net_pay_pence == 260_014
+    assert ras.total_employer_cost_pence == 405_185
+
+    // Net-Pay deducts £149.00 before PAYE -> tax drops by 20% of £149 = £29.80 (49_050 - 2_980 = 46_070p).
+    // Employee takes home identical net pay (£2,600.14) while NI remains on full £3,500.00!
+    let net_pay = calculate_payslip(PayslipInput {
+        gross_pay_pence: 350_000,
+        frequency: .Monthly,
+        period_number: 1,
+        tax_code: "1257L",
+        ni_category: .A,
+        student_loan: .Plan2,
+        postgrad_loan: false,
+        pension_scheme: .NetPay,
+        pension_ee_bps: 500,
+        pension_er_bps: 300,
+    })?
+
+    assert net_pay.taxable_pay_pence == 335_100
+    assert net_pay.paye_tax_pence == 46_070
+    assert net_pay.employee_ni_pence == 19_616
+    assert net_pay.pension_ee_cash_pence == 14_900
+    assert net_pay.pension_relief_pence == 0
+    assert net_pay.net_pay_pence == 260_014
+}
+
+test "format_pence and parse_pounds_to_pence" {
+    assert format_pence(350_000) == "£3,500.00"
+    assert format_pence(49_050) == "£490.50"
+    assert format_pence(0) == "£0.00"
+    assert format_pence(-12_345) == "-£123.45"
+    assert format_pence(123_456_789) == "£1,234,567.89"
+    assert format_decimal_pence(350_000) == "3500.00"
+    assert format_decimal_pence(-49_050) == "-490.50"
+
+    assert parse_pounds_to_pence("3500") == .Some(350_000)
+    assert parse_pounds_to_pence("£3,500.50") == .Some(350_050)
+    assert parse_pounds_to_pence("490.50") == .Some(49_050)
+    assert parse_pounds_to_pence("bad") == .None
+}
+
+// ============================================================================
+// 4. Read-Only HMRC SQLite Importer Tests (Real Blank DB + Populated Temp DB)
+// ============================================================================
+
+test "import real hmrc blank sqlite3 db read-only" {
+    provide { std.sys.Host } {
+        let real_path = "/tmp/bpt-pkg/expanded/uk.gov.hmrc.bptrti.pkg/Payload/Basic PAYE Tools.app/Contents/Helpers/rti.app/Contents/Resources/sqlite3.db"
+        if std.sys.Fs.exists(real_path)? {
+            let before = std.sys.Fs.read(real_path)?
+            let snap = import_hmrc_db(real_path)?
+            let after = std.sys.Fs.read(real_path)?
+            assert snap.read_only == true
+            assert snap.employers.is_empty()
+            assert snap.employees.is_empty()
+            assert before.len() == after.len()
+        }
+    }
+}
+
+priv fn populate_synthetic_hmrc_db(db_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let wdb = bsqlite.Database.open_rw(db_path)?
+    let stmts: Vec<str> = [
+        "CREATE TABLE bptrti_employer (id INTEGER PRIMARY KEY, name TEXT NOT NULL, payeref TEXT NOT NULL, accountsofficeref TEXT NOT NULL, sautr TEXT NOT NULL, cotaxref TEXT NOT NULL, econ TEXT NOT NULL, address1 TEXT NOT NULL, address2 TEXT NOT NULL, address3 TEXT NOT NULL, address4 TEXT NOT NULL, postcode TEXT NOT NULL, taxyear INTEGER, employernics INTEGER NOT NULL)",
+        "CREATE TABLE employers_r26_employer (employerpcd_ptr_id INTEGER NOT NULL PRIMARY KEY, address1 TEXT NOT NULL, address2 TEXT NOT NULL, address3 TEXT NOT NULL, address4 TEXT NOT NULL, postcode TEXT NOT NULL, employernics INTEGER NOT NULL)",
+        "CREATE TABLE bptrti_employee (id INTEGER NOT NULL PRIMARY KEY, employer_id INTEGER NOT NULL, employeetype TEXT NOT NULL)",
+        "CREATE TABLE employees_r26_employeepayrolled (employeepayrolledpcd_ptr_id INTEGER PRIMARY KEY, payrollid TEXT NOT NULL, title TEXT NOT NULL, forename TEXT NOT NULL, surname TEXT NOT NULL, taxcode TEXT, taxcodeinuse TEXT NOT NULL, wk1mth1 INTEGER, currentwk1mth1 INTEGER, niletter TEXT, actualdirector INTEGER, nicmethod TEXT, studentloan INTEGER, studentloanplantype TEXT, postgradloan INTEGER, paymethod TEXT, totalpaytodate TEXT NOT NULL, totaltaxtodate TEXT NOT NULL)",
+        "CREATE TABLE employee_ytd_data_r26_payeytd (id INTEGER NOT NULL PRIMARY KEY, employee_id INTEGER NOT NULL, totalpayinthisemployment TEXT NOT NULL, totaltaxinthisemployment TEXT NOT NULL)",
+        "CREATE TABLE employee_ytd_data_r26_nicytd (id INTEGER NOT NULL PRIMARY KEY, employee_id INTEGER NOT NULL, niletter TEXT NOT NULL, payfornicsytd TEXT NOT NULL, employeescontributionsytd TEXT NOT NULL, employerscontributionsytd TEXT NOT NULL)",
+        "CREATE TABLE employee_ytd_data_r26_slytd (id INTEGER PRIMARY KEY, employee_id INTEGER NOT NULL, studentloandeductionytd TEXT NOT NULL, postgradloandeductionytd TEXT NOT NULL, pensioncontribpaidytd TEXT NOT NULL, pensioncontribnotpaidytd TEXT NOT NULL)",
+        "INSERT INTO bptrti_employer VALUES (1, 'Acme Engineering Ltd', '120/AB12345', '120PA00012345', '', '1234567890', '', '10 High St', 'Manchester', '', '', 'M1 1AA', 2026, 1)",
+        "INSERT INTO employers_r26_employer VALUES (1, '10 High St', 'Manchester', 'Lancashire', '', 'M1 1AA', 1)",
+        "INSERT INTO bptrti_employee VALUES (10, 1, 'payrolled')",
+        "INSERT INTO employees_r26_employeepayrolled VALUES (10, 'EMP010', 'Ms', 'Jane', 'Doe', '1257L', '1257L', 0, 0, 'A', 0, '', 1, '02', 0, 'M1', '7000.00', '981.00')",
+        "INSERT INTO employee_ytd_data_r26_payeytd VALUES (1, 10, '7000.00', '981.00')",
+        "INSERT INTO employee_ytd_data_r26_nicytd VALUES (1, 10, 'A', '7000.00', '392.32', '924.90')",
+        "INSERT INTO employee_ytd_data_r26_slytd VALUES (1, 10, '188.00', '0.00', '0.00', '238.40')",
+    ]
+    let failed: Option<bsqlite.Error> = .None
+    for sql in stmts {
+        let r: Result<bsqlite.Outcome, bsqlite.Error> = try wdb.exec(sql)
+        if r is .Err(e) {
+            failed = .Some(e)
+            break
+        }
+    }
+    bsqlite.Database.close(move wdb)
+    if failed is .Some(e) {
+        fail e
+    }
+}
+
+test "import synthetic populated hmrc sqlite3 db read-only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("paye-hmrc-test-")?
+        let path_res: Result<str, std.sys.IoError> = try tmp.join("sqlite3.db")
+        let db_path = match path_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.r#test.TempDir.close(move tmp)?
+                fail e
+            },
+        }
+
+        let pop_res: Result<(), bsqlite.Error> = try populate_synthetic_hmrc_db(db_path)
+        let snap_res: Result<PayrollSnapshot, ImportError> = try import_hmrc_db(db_path)
+        std.r#test.TempDir.close(move tmp)?
+
+        let _ = pop_res?
+        let snap = snap_res?
+
+        assert snap.read_only == true
+        assert snap.employers.len() == 1
+        assert snap.employers[0].name == "Acme Engineering Ltd"
+        assert snap.employers[0].paye_ref == "120/AB12345"
+        assert snap.employers[0].address3 == "Lancashire"
+
+        assert snap.employees.len() == 1
+        let emp = snap.employees[0].clone()
+        assert emp.full_name() == "Ms Jane Doe"
+        assert emp.payroll_id == "EMP010"
+        assert emp.tax_code == "1257L"
+        assert emp.ni_letter == "A"
+        assert emp.student_loan_plan == "02"
+        assert emp.ytd_pay_pence == 700_000
+        assert emp.ytd_tax_pence == 98_100
+        assert emp.ytd_ni_pay_pence == 700_000
+        assert emp.ytd_ee_ni_pence == 39_232
+        assert emp.ytd_er_ni_pence == 92_490
+        assert emp.ytd_student_loan_pence == 18_800
+        assert emp.ytd_pension_not_paid_pence == 23_840
+    }
+}
+
+// ============================================================================
+// 5. GovTalk v2.0 + FullPaymentSubmission-2027-v1-0 XML Preview Tests
+// ============================================================================
+
+test "render fps preview xml is well-formed and escapes special characters" {
+    let input = PayslipInput {
+        gross_pay_pence: 350_000,
+        frequency: .Monthly,
+        period_number: 1,
+        tax_code: "1257L",
+        ni_category: .A,
+        student_loan: .Plan2,
+        postgrad_loan: false,
+        pension_scheme: .ReliefAtSource,
+        pension_ee_bps: 500,
+        pension_er_bps: 300,
+    }
+    let result = calculate_payslip(input)?
+
+    let employer = FpsEmployerInfo {
+        tax_office_number: "120",
+        tax_office_reference: "AB12345",
+        accounts_office_ref: "120PA00012345",
+        employer_name: "Smith & Co <UK>",
+        period_end_date: "2027-04-05",
+    }
+    let employee = FpsEmployeeInfo {
+        payroll_id: "EMP&001",
+        nino: "AB123456C",
+        title: "Mr",
+        forename: "Alex & Co",
+        surname: "O'Connor <Jr>",
+        dob: "1990-05-15",
+        gender: "M",
+        payment_date: "2026-04-30",
+        hours_worked: "C",
+    }
+
+    let doc = render_fps_preview_xml(employer, employee, input, result)
+
+    // Key GovTalk v2.0 + 2026-27 FPS preview assertions
+    assert doc.contains("<EnvelopeVersion>2.0</EnvelopeVersion>")
+    assert doc.contains("<VendorID>0000</VendorID>")
+    assert doc.contains("TEST-PENDING-VENDOR-ID")
+    assert doc.contains("<Product>Basic PAYE Native (Preview)</Product>")
+    assert doc.contains("http://www.govtalk.gov.uk/taxation/PAYE/RTI/FullPaymentSubmission/26-27/1")
+    assert doc.contains("<RelatedTaxYear>26-27</RelatedTaxYear>")
+    assert doc.contains("<TaxDeductedOrRefunded>490.50</TaxDeductedOrRefunded>")
+    assert doc.contains("<EmpeeContribnsInPd>196.16</EmpeeContribnsInPd>")
+    assert doc.contains("<StudentLoanRecovered PlanType=\"02\">94.00</StudentLoanRecovered>")
+    assert doc.contains("<Fore>Alex &amp; Co</Fore>")
+    assert doc.contains("<Sur>O'Connor &lt;Jr&gt;</Sur>")
+
+    // Validate well-formed XML by scanning every token through Blood's `xml.Scanner`.
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(doc).view_of())
+    scanner.finish()
+    let tokens: u64 = 0
+    loop () {
+        let step = scanner.next()?
+        match step {
+            .Token(_) => {
+                tokens += 1
+                continue()
+            },
+            .Eof => break,
+            .NeedMore => break,
+        }
+    }
+    assert tokens > 40
+}
+
+test "helpers split_paye_ref category parsing and error cases" {
+    let parts = split_paye_ref("120/AB12345")
+    assert parts.0 == "120"
+    assert parts.1 == "AB12345"
+
+    assert NiCategory.parse("a") == .Some(.A)
+    assert NiCategory.parse("M") == .Some(.M)
+    assert NiCategory.parse("Z") == .None
+    assert StudentLoanPlan.parse("02") == .Plan2
+    assert StudentLoanPlan.parse("Plan 5") == .Plan5
+    assert StudentLoanPlan.parse("") == .None
+    assert PayFrequency.Monthly.label() == "Monthly"
+    assert StudentLoanPlan.Plan2.label() == "Plan 2"
+    assert student_loan_annual_threshold_2026(.Plan2) == 2_938_500
+
+    let bad_code: Result<TaxCode, CalcError> = try parse_tax_code("INVALID", false)
+    assert bad_code == .Err(.InvalidTaxCode)
+
+    let ok_code = parse_tax_code("1257L", false)?
+    let bad_period: Result<PayeResult, CalcError> = try calculate_paye(ok_code, .Monthly, 13, 350_000, 0, 0)
+    assert bad_period == .Err(.InvalidPeriod)
+
+    // Marriage allowance codes 1383M (+£1,260 allowance) & 1131N (-£1,260 allowance)
+    let m_code = parse_tax_code("1383M", false)?
+    let m_res = calculate_paye(m_code, .Monthly, 1, 350_000, 0, 0)?
+    // Annual taxable = £42,000 - £13,830 = £28,170 -> 20% = £5,634/yr -> £469.50/mo
+    assert m_res.tax_due_pence == 46_950
+
+    let n_code = parse_tax_code("1131N", false)?
+    let n_res = calculate_paye(n_code, .Monthly, 1, 350_000, 0, 0)?
+    // Annual taxable = £42,000 - £11,310 = £30,690 -> 20% = £6,138/yr -> £511.50/mo
+    assert n_res.tax_due_pence == 51_150
+
+    // Weekly NI & pension check (£700/wk Cat A)
+    let wk_ni = calculate_ni(.A, .Weekly, 70_000)
+    // EE: 8% * (700 - 242 = 458) = £36.64 (3_664p); ER: 15% * (700 - 96 = 604) = £90.60 (9_060p)
+    assert wk_ni.employee_ni_pence == 3_664
+    assert wk_ni.employer_ni_pence == 9_060
+
+    let wk_pen = calculate_pension(.ReliefAtSource, .QualifyingEarnings, .Weekly, 70_000, 500, 300)
+    // Qualifying = £700 - £120 = £580 -> 5% = £29.00 (cash £23.20, relief £5.80), 3% ER = £17.40
+    assert wk_pen.qualifying_earnings_pence == 58_000
+    assert wk_pen.employee_gross_pence == 2_900
+    assert wk_pen.employee_cash_pence == 2_320
+    assert wk_pen.basic_rate_relief_pence == 580
+    assert wk_pen.employer_pence == 1_740
+}

@@ -1,0 +1,1039 @@
+/// Native Apple Silicon Metal GUI for Basic PAYE Native (2026–27 UK PAYE RTI).
+/// Uses Blood's `pkg/ui` (`ui.run` + `ui.kit`).
+namespace paye_native
+
+// ---------------------------------------------------------------------------
+// Constants & Option Tables
+// ---------------------------------------------------------------------------
+
+pub const APP_WINDOW_TITLE: str = "Basic PAYE Native — 2026–27"
+pub const APP_WINDOW_W: f32 = 1180.0
+pub const APP_WINDOW_H: f32 = 820.0
+
+priv const TAB_CALC: u64 = 0u64
+priv const TAB_IMPORT: u64 = 1u64
+priv const TAB_XML: u64 = 2u64
+
+priv fn ni_category_at(ix: u64) -> NiCategory {
+    match ix {
+        0u64 => .A
+        1u64 => .M
+        2u64 => .C
+        3u64 => .B
+        4u64 => .J
+        _ => .A
+    }
+}
+
+priv fn ni_category_index(cat: NiCategory) -> u64 {
+    match cat {
+        .A => 0u64
+        .M => 1u64
+        .C => 2u64
+        .B => 3u64
+        .J => 4u64
+        _ => 0u64
+    }
+}
+
+priv fn ni_category_desc(cat: NiCategory) -> str {
+    match cat {
+        .A => "Cat A — Standard employee (EE 8% PT–UEL, 2% above; ER 15% above ST)"
+        .M => "Cat M — Under 21 (EE 8% / 2%; ER 0% up to UST, 15% above)"
+        .C => "Cat C — Over State Pension age (EE 0%; ER 15% above ST)"
+        .B => "Cat B — Reduced rate (EE 1.85% / 2%; ER 15% above ST)"
+        .J => "Cat J — Deferment (EE 2% above PT; ER 15% above ST)"
+        .H => "Cat H — Apprentice under 25 (EE 8% / 2%; ER 0% up to UST, 15% above)"
+        .V => "Cat V — Veteran (EE 8% / 2%; ER 0% up to UST, 15% above)"
+        .X => "Cat X — Exempt (EE 0%; ER 0%)"
+    }
+}
+
+priv fn student_loan_at(ix: u64) -> StudentLoanPlan {
+    match ix {
+        0u64 => .None
+        1u64 => .Plan1
+        2u64 => .Plan2
+        3u64 => .Plan4
+        4u64 => .Plan5
+        _ => .None
+    }
+}
+
+priv fn student_loan_index(plan: StudentLoanPlan) -> u64 {
+    match plan {
+        .None => 0u64
+        .Plan1 => 1u64
+        .Plan2 => 2u64
+        .Plan4 => 3u64
+        .Plan5 => 4u64
+    }
+}
+
+priv fn pension_scheme_at(ix: u64) -> PensionScheme {
+    match ix {
+        0u64 => .None
+        1u64 => .ReliefAtSource
+        2u64 => .NetPay
+        _ => .ReliefAtSource
+    }
+}
+
+priv fn pension_scheme_index(scheme: PensionScheme) -> u64 {
+    match scheme {
+        .None => 0u64
+        .ReliefAtSource => 1u64
+        .NetPay => 2u64
+    }
+}
+
+priv fn pension_scheme_label(scheme: PensionScheme) -> str {
+    match scheme {
+        .None => "None"
+        .ReliefAtSource => "Relief at source (80% cash / 20% relief)"
+        .NetPay => "Net pay (pre-tax deduction)"
+    }
+}
+
+priv fn format_bps_pct(bps: i64) -> str {
+    let whole = bps / 100
+    let rem = bps % 100
+    if rem == 0 {
+        "${whole}%"
+    } else if rem % 10 == 0 {
+        "${whole}.${rem / 10}%"
+    } else if rem < 10 {
+        "${whole}.0${rem}%"
+    } else {
+        "${whole}.${rem}%"
+    }
+}
+
+priv fn bps_rate_label(ee_bps: i64, er_bps: i64) -> str {
+    "${format_bps_pct(ee_bps)} EE / ${format_bps_pct(er_bps)} ER"
+}
+
+// ---------------------------------------------------------------------------
+// App State & Messages
+// ---------------------------------------------------------------------------
+
+pub enum AppMsg {
+    SetTab { tab: u64 }
+    EditGross { change: ui.FieldChange }
+    SetGrossPreset { value: str }
+    SetFrequency { ix: u64 }
+    EditTaxCode { change: ui.FieldChange }
+    SetTaxCodePreset { code: str }
+    ToggleW1M1
+    SetNiCategory { ix: u64 }
+    SetStudentLoan { ix: u64 }
+    TogglePostgradLoan
+    SetPensionScheme { ix: u64 }
+    SetPensionPreset { ee_bps: i64, er_bps: i64 }
+    EditDbPath { change: ui.FieldChange }
+    ResetDbPath
+    InspectDb
+    LoadEmployee { ix: u64 }
+    ToggleShowEmployeeDetail
+}
+
+pub enum ImportStatus {
+    Idle
+    Loaded { snapshot: PayrollSnapshot }
+    Failed { detail: str }
+}
+
+pub struct PayeAppState {
+    active_tab: u64 = 0u64
+
+    // Tab 1: Calculator inputs
+    gross_field: ui.TextField = ui.TextField { value: "3500.00" }
+    frequency: PayFrequency = .Monthly
+    tax_code_field: ui.TextField = ui.TextField { value: "1257L" }
+    w1m1: bool = false
+    ni_category: NiCategory = .A
+    student_loan: StudentLoanPlan = .Plan2
+    postgrad_loan: bool = false
+    pension_scheme: PensionScheme = .ReliefAtSource
+    pension_ee_bps: i64 = 500
+    pension_er_bps: i64 = 300
+
+    // Cached calculator result (refreshed on every input change)
+    calc_error: Option<str> = .None
+    last_input: PayslipInput = PayslipInput { gross_pay_pence: 350000 }
+    last_result: PayslipResult = PayslipResult {
+        gross_pay_pence: 0
+        taxable_pay_pence: 0
+        paye_tax_pence: 0
+        tax_capped: false
+        employee_ni_pence: 0
+        employer_ni_pence: 0
+        ni_at_lel_pence: 0
+        ni_lel_to_pt_pence: 0
+        ni_pt_to_uel_pence: 0
+        student_loan_pence: 0
+        postgrad_loan_pence: 0
+        pension_qualifying_pence: 0
+        pension_ee_gross_pence: 0
+        pension_ee_cash_pence: 0
+        pension_relief_pence: 0
+        pension_er_pence: 0
+        total_deductions_pence: 0
+        net_pay_pence: 0
+        total_employer_cost_pence: 0
+    }
+
+    // Tab 2: Read-only HMRC sqlite3.db importer
+    default_db_path: str = ""
+    db_path_field: ui.TextField = ui.TextField { value: "" }
+    import_status: ImportStatus = .Idle
+    selected_emp_index: Option<u64> = .None
+    show_emp_detail: bool = false
+
+    // Tab 3: XML Preview metadata (updated when an employee is loaded from Tab 2)
+    fps_employer: FpsEmployerInfo = FpsEmployerInfo {}
+    fps_employee: FpsEmployeeInfo = FpsEmployeeInfo {}
+    cached_xml: str = ""
+}
+
+pub fn build_payslip_input(s: PayeAppState) -> (Option<PayslipInput>, Option<str>) {
+    let .Some(gross_pence) = parse_pounds_to_pence(s.gross_field.value.trim()) else {
+        return (.None, .Some("Enter a valid gross pay amount in pounds (e.g. 3500.00)."))
+    }
+    if gross_pence < 0 {
+        return (.None, .Some("Gross pay cannot be negative."))
+    }
+    let code_str = s.tax_code_field.value.trim()
+    if code_str.is_empty() {
+        return (.None, .Some("Enter a UK tax code (e.g. 1257L, S1257L, BR, D0, 0T)."))
+    }
+    let input = PayslipInput {
+        gross_pay_pence: gross_pence
+        frequency: s.frequency
+        period_number: 1
+        tax_code: code_str
+        w1m1: s.w1m1
+        ni_category: s.ni_category
+        student_loan: s.student_loan
+        postgrad_loan: s.postgrad_loan
+        pension_scheme: s.pension_scheme
+        pension_basis: .QualifyingEarnings
+        pension_ee_bps: s.pension_ee_bps
+        pension_er_bps: s.pension_er_bps
+    }
+    (.Some(input), .None)
+}
+
+pub fn recompute_app(mut s: PayeAppState) {
+    let (maybe_in, maybe_err) = build_payslip_input(s)
+    match maybe_in {
+        .None => {
+            s.calc_error = maybe_err
+        }
+        .Some(input) => {
+            let res_opt: Option<PayslipResult> = try {
+                .Some(calculate_payslip(input)?)
+            } catch {
+                CalcError.InvalidTaxCode => {
+                    s.calc_error = .Some("Unrecognised UK tax code \"${input.tax_code}\". Try 1257L, S1257L, BR, D0, 0T, NT, or K500.")
+                    .None
+                }
+                CalcError.InvalidPeriod => {
+                    s.calc_error = .Some("Invalid pay period number for selected frequency.")
+                    .None
+                }
+            }
+            match res_opt {
+                .Some(result) => {
+                    s.calc_error = .None
+                    s.cached_xml = render_fps_preview_xml(s.fps_employer, s.fps_employee, input, result)
+                    s.last_input = input
+                    s.last_result = result
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+pub fn new_app_state(default_db_path: str) -> PayeAppState {
+    let s = PayeAppState {
+        default_db_path: default_db_path.clone()
+        db_path_field: ui.TextField { value: default_db_path.clone() }
+    }
+    recompute_app(mut s)
+    s
+}
+
+priv fn apply_loaded_employee(mut s: PayeAppState, emp: ImportedEmployee, emp_ix: u64, employers: Vec<ImportedEmployer>) {
+    s.tax_code_field.value = emp.tax_code.clone()
+    s.tax_code_field.rev = s.tax_code_field.rev + 1u64
+    s.w1m1 = emp.w1m1
+    if NiCategory.parse(emp.ni_letter) is .Some(cat) {
+        s.ni_category = cat
+    }
+    s.student_loan = StudentLoanPlan.parse(emp.student_loan_plan)
+    s.postgrad_loan = emp.postgrad_loan
+    s.selected_emp_index = .Some(emp_ix)
+
+    // Sync employer details if matched by employer_id.
+    for er in employers {
+        if er.id == emp.employer_id {
+            let (office_no, office_ref) = split_paye_ref(er.paye_ref)
+            s.fps_employer = FpsEmployerInfo {
+                tax_office_number: if office_no.is_empty() { "120" } else { office_no }
+                tax_office_reference: if office_ref.is_empty() { "AB12345" } else { office_ref }
+                accounts_office_ref: if er.accounts_office_ref.is_empty() { "120PA00012345" } else { er.accounts_office_ref.clone() }
+                employer_name: if er.name.is_empty() { "Imported Employer" } else { er.name.clone() }
+                period_end_date: "2027-04-05"
+            }
+            break
+        }
+    }
+
+    s.fps_employee = FpsEmployeeInfo {
+        payroll_id: if emp.payroll_id.is_empty() { "EMP001" } else { emp.payroll_id.clone() }
+        nino: emp.nino.clone()
+        title: emp.title.clone()
+        forename: emp.forename.clone()
+        surname: emp.surname.clone()
+        dob: "1990-05-15"
+        gender: "M"
+        payment_date: "2026-04-30"
+        hours_worked: "C"
+    }
+
+    recompute_app(mut s)
+    s.active_tab = TAB_CALC
+}
+
+priv fn run_import(mut s: PayeAppState) needs { std.sys.Fs } {
+    let path = s.db_path_field.value.trim()
+    if path.is_empty() {
+        s.import_status = .Failed { detail: "Enter a path to an HMRC sqlite3.db file." }
+        return
+    }
+    let outcome: ImportStatus = try {
+        let snap = import_hmrc_db(path)?
+        .Loaded { snapshot: snap }
+    } catch {
+        ImportError.OpenFailed { detail } => .Failed { detail: "Open failed: $detail" }
+        ImportError.QueryFailed { detail } => .Failed { detail: "Query failed: $detail" }
+    }
+    s.import_status = outcome
+    s.selected_emp_index = .None
+}
+
+// ---------------------------------------------------------------------------
+// State Update (`on`)
+// ---------------------------------------------------------------------------
+
+pub fn app_on(mut s: PayeAppState, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> needs { std.sys.Fs } {
+    match move msg {
+        .SetTab { tab } => {
+            s.active_tab = tab
+        }
+        .EditGross { change } => {
+            let _ = s.gross_field.apply_change(change)
+            recompute_app(mut s)
+        }
+        .SetGrossPreset { value } => {
+            s.gross_field.value = value
+            s.gross_field.rev = s.gross_field.rev + 1u64
+            recompute_app(mut s)
+        }
+        .SetFrequency { ix } => {
+            s.frequency = if ix == 1u64 { .Weekly } else { .Monthly }
+            recompute_app(mut s)
+        }
+        .EditTaxCode { change } => {
+            let _ = s.tax_code_field.apply_change(change)
+            recompute_app(mut s)
+        }
+        .SetTaxCodePreset { code } => {
+            s.tax_code_field.value = code
+            s.tax_code_field.rev = s.tax_code_field.rev + 1u64
+            recompute_app(mut s)
+        }
+        .ToggleW1M1 => {
+            s.w1m1 = !s.w1m1
+            recompute_app(mut s)
+        }
+        .SetNiCategory { ix } => {
+            s.ni_category = ni_category_at(ix)
+            recompute_app(mut s)
+        }
+        .SetStudentLoan { ix } => {
+            s.student_loan = student_loan_at(ix)
+            recompute_app(mut s)
+        }
+        .TogglePostgradLoan => {
+            s.postgrad_loan = !s.postgrad_loan
+            recompute_app(mut s)
+        }
+        .SetPensionScheme { ix } => {
+            s.pension_scheme = pension_scheme_at(ix)
+            recompute_app(mut s)
+        }
+        .SetPensionPreset { ee_bps, er_bps } => {
+            s.pension_ee_bps = ee_bps
+            s.pension_er_bps = er_bps
+            if ee_bps == 0 && er_bps == 0 {
+                s.pension_scheme = .None
+            } else if s.pension_scheme is .None {
+                s.pension_scheme = .ReliefAtSource
+            }
+            recompute_app(mut s)
+        }
+        .EditDbPath { change } => {
+            let _ = s.db_path_field.apply_change(change)
+        }
+        .ResetDbPath => {
+            s.db_path_field.value = s.default_db_path.clone()
+            s.db_path_field.rev = s.db_path_field.rev + 1u64
+        }
+        .InspectDb => {
+            run_import(mut s)
+        }
+        .LoadEmployee { ix } => {
+            if s.import_status.clone() is .Loaded { snapshot } {
+                if snapshot.employees.get_view(ix) is .Some(emp) {
+                    apply_loaded_employee(mut s, emp.clone(), ix, snapshot.employers)
+                }
+            }
+        }
+        .ToggleShowEmployeeDetail => {
+            s.show_emp_detail = !s.show_emp_detail
+        }
+    }
+    cmds
+}
+
+// ---------------------------------------------------------------------------
+// Drawing Helpers
+// ---------------------------------------------------------------------------
+
+priv fn color_net_green() -> ui.Color {
+    ui.Color.from_rgb(0x4ade80u32, 1.0)
+}
+
+priv fn color_deduction_coral() -> ui.Color {
+    ui.Color.from_rgb(0xf87171u32, 1.0)
+}
+
+priv fn color_xml_ink() -> ui.Color {
+    ui.Color.from_rgb(0xd4d4d8u32, 1.0)
+}
+
+priv fn color_xml_tag() -> ui.Color {
+    ui.Color.from_rgb(0x93c5fdu32, 1.0)
+}
+
+priv fn color_xml_bg() -> ui.Color {
+    ui.Color.from_rgb(0x111114u32, 1.0)
+}
+
+priv fn color_row_alt() -> ui.Color {
+    ui.Color.from_rgb(0xffffffu32, 0.03)
+}
+
+priv fn draw_kv_row(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    label: str,
+    value: str,
+    value_color: ui.Color,
+    bold: bool,
+    theme: ui.tokens.Theme,
+) {
+    let t = match theme {
+        .Dark => ui.Theme.dark()
+        .Light => ui.Theme.light()
+    }
+    let face = if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    let val_face = if bold { ui.FACE_BOLD } else { ui.FACE_MONO }
+    let label_st = v.style(ui.Style {
+        font: ui.Font.sized(if bold { 13.5 } else { 13.0 }, face)
+        color: .Some(if bold { t.text } else { t.muted })
+    })
+    let val_st = v.style(ui.Style {
+        font: ui.Font.aligned(if bold { 14.0 } else { 13.0 }, val_face, .Right)
+        color: .Some(value_color)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.text("lbl", label, label_st)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        v.text("val", value, val_st)
+    }
+}
+
+priv fn draw_caption(mut v: ui.View<AppMsg>, key: str, msg: str, theme: ui.tokens.Theme) {
+    let t = match theme {
+        .Dark => ui.Theme.dark()
+        .Light => ui.Theme.light()
+    }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    v.text(key, msg, st)
+}
+
+priv fn format_deduction_pence(pence: i64) -> str {
+    if pence <= 0 {
+        format_pence(0)
+    } else {
+        "-${format_pence(pence)}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header & Chrome
+// ---------------------------------------------------------------------------
+
+priv fn draw_header(s: PayeAppState, mut v: ui.View<AppMsg>, theme: ui.tokens.Theme) {
+    let t = ui.Theme.dark()
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(19.0, ui.FACE_BOLD)
+        color: .Some(t.text)
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let header_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(24.0, 16.0)
+        corners: .Sharp
+    })
+    v.col("header", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: header_st }) { mut v =>
+        v.row("top_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            v.col("titles", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("app_title", "Basic PAYE Native", title_st)
+                v.text("app_sub", "Clean-room UK PAYE RTI prototype  •  Apple Silicon Metal (Blood + pkg/ui)", sub_st)
+            }
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            v.row("badges", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.badge(mut v, "yr", TAX_YEAR_LABEL, .Link, theme)
+                ui.kit.badge(mut v, "ro", "Read-Only DB", .Ok, theme)
+                ui.kit.badge(mut v, "cert", "No HMRC Cert", .Warn, theme)
+            }
+        }
+        ui.kit.tabs(
+            mut v,
+            "nav_tabs",
+            ["Payslip Calculator", "HMRC DB Importer", "RTI FPS XML Preview"],
+            s.active_tab,
+            .Underline,
+            theme,
+            |ix| .SetTab { tab: ix },
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 1: Interactive 2026–27 Payslip Calculator
+// ---------------------------------------------------------------------------
+
+priv fn draw_calc_tab(s: PayeAppState, mut v: ui.View<AppMsg>, theme: ui.tokens.Theme) {
+    let t = ui.Theme.dark()
+    v.row("calc_layout", ui.Box { w: .Fill, h: .Hug, gap: 20.0, align: .Start }) { mut v =>
+        // Left column: Inputs
+        v.col("inputs_col", ui.Box { w: .Fixed { pt: 472.0 }, h: .Hug, gap: 16.0 }) { mut v =>
+            // Gross Pay & Tax Code Card
+            ui.kit.card_titled(
+                mut v,
+                "pay_card",
+                "Gross Pay & Tax Code",
+                "Live 2026–27 calculation in exact integer pence",
+                .Default,
+                theme,
+            ) { mut v =>
+                v.row("freq_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                    let lbl_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                        color: .Some(t.muted)
+                    })
+                    v.text("freq_lbl", "Pay frequency", lbl_st)
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    let freq_ix: u64 = if s.frequency is .Weekly { 1u64 } else { 0u64 }
+                    ui.kit.segments(mut v, "freq_seg", ["Monthly", "Weekly"], freq_ix, 196.0, theme, |ix| .SetFrequency { ix })
+                }
+
+                ui.kit.divider_h(mut v, "d_gross", theme)
+
+                ui.kit.section_heading(mut v, "gross_hdr", "GROSS PAY (£)", theme)
+                ui.kit.field(mut v, "gross_input", "Gross pay in pounds", s.gross_field, theme, |move c| .EditGross { change: move c })
+                v.row("gross_presets", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    let p0 = if s.frequency is .Weekly { ("£400", "400.00") } else { ("£1.5k", "1500.00") }
+                    let p1 = if s.frequency is .Weekly { ("£600", "600.00") } else { ("£2.5k", "2500.00") }
+                    let p2 = if s.frequency is .Weekly { ("£800", "800.00") } else { ("£3.5k", "3500.00") }
+                    let p3 = if s.frequency is .Weekly { ("£1.2k", "1200.00") } else { ("£5k", "5000.00") }
+                    let p4 = if s.frequency is .Weekly { ("£1.8k", "1800.00") } else { ("£8k", "8000.00") }
+                    let bs = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+                    ui.kit.button(mut v, "gp0", p0.0, bs, theme, .SetGrossPreset { value: p0.1 })
+                    ui.kit.button(mut v, "gp1", p1.0, bs, theme, .SetGrossPreset { value: p1.1 })
+                    ui.kit.button(mut v, "gp2", p2.0, bs, theme, .SetGrossPreset { value: p2.1 })
+                    ui.kit.button(mut v, "gp3", p3.0, bs, theme, .SetGrossPreset { value: p3.1 })
+                    ui.kit.button(mut v, "gp4", p4.0, bs, theme, .SetGrossPreset { value: p4.1 })
+                }
+
+                ui.kit.divider_h(mut v, "d_code", theme)
+
+                ui.kit.section_heading(mut v, "code_hdr", "TAX CODE (rUK / SCOTLAND / WALES)", theme)
+                ui.kit.field(mut v, "code_input", "UK tax code", s.tax_code_field, theme, |move c| .EditTaxCode { change: move c })
+                v.row("code_presets", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    let bs = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+                    ui.kit.button(mut v, "tc0", "1257L", bs, theme, .SetTaxCodePreset { code: "1257L" })
+                    ui.kit.button(mut v, "tc1", "S1257L", bs, theme, .SetTaxCodePreset { code: "S1257L" })
+                    ui.kit.button(mut v, "tc2", "BR", bs, theme, .SetTaxCodePreset { code: "BR" })
+                    ui.kit.button(mut v, "tc3", "D0", bs, theme, .SetTaxCodePreset { code: "D0" })
+                    ui.kit.button(mut v, "tc4", "0T", bs, theme, .SetTaxCodePreset { code: "0T" })
+                }
+                ui.kit.switch_compact(mut v, "w1m1_sw", "Week 1 / Month 1 (non-cumulative)", s.w1m1, .ToggleW1M1, theme)
+            }
+
+            // NI, Student Loan & Pension Card
+            ui.kit.card_titled(
+                mut v,
+                "ded_card",
+                "NI Category, Loans & Pension",
+                "Class 1 NI, SLC reg 44 floor-to-£1, auto-enrolment",
+                .Default,
+                theme,
+            ) { mut v =>
+                ui.kit.section_heading(mut v, "ni_hdr", "NATIONAL INSURANCE CATEGORY", theme)
+                ui.kit.segments(
+                    mut v,
+                    "ni_seg",
+                    ["A", "M", "C", "B", "J"],
+                    ni_category_index(s.ni_category),
+                    310.0,
+                    theme,
+                    |ix| .SetNiCategory { ix },
+                )
+                draw_caption(mut v, "ni_desc", ni_category_desc(s.ni_category), theme)
+
+                ui.kit.divider_h(mut v, "d_sl", theme)
+
+                ui.kit.section_heading(mut v, "sl_hdr", "STUDENT LOAN PLAN", theme)
+                ui.kit.segments(
+                    mut v,
+                    "sl_seg",
+                    ["None", "Plan 1", "Plan 2", "Plan 4", "Plan 5"],
+                    student_loan_index(s.student_loan),
+                    420.0,
+                    theme,
+                    |ix| .SetStudentLoan { ix },
+                )
+                ui.kit.switch_compact(
+                    mut v,
+                    "pgl_sw",
+                    "Postgraduate Loan (6% above £1,750/mo)",
+                    s.postgrad_loan,
+                    .TogglePostgradLoan,
+                    theme,
+                )
+
+                ui.kit.divider_h(mut v, "d_pen", theme)
+
+                v.row("pen_hdr_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    ui.kit.section_heading(mut v, "pen_hdr", "WORKPLACE PENSION", theme)
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    ui.kit.badge(mut v, "pen_rate", bps_rate_label(s.pension_ee_bps, s.pension_er_bps), .Neutral, theme)
+                }
+                ui.kit.segments(
+                    mut v,
+                    "pen_seg",
+                    ["None", "Relief at source", "Net pay"],
+                    pension_scheme_index(s.pension_scheme),
+                    420.0,
+                    theme,
+                    |ix| .SetPensionScheme { ix },
+                )
+                v.row("pen_presets", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    let bs = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+                    ui.kit.button(mut v, "pp0", "5% / 3%", bs, theme, .SetPensionPreset { ee_bps: 500, er_bps: 300 })
+                    ui.kit.button(mut v, "pp1", "4% / 4%", bs, theme, .SetPensionPreset { ee_bps: 400, er_bps: 400 })
+                    ui.kit.button(mut v, "pp2", "8% / 5%", bs, theme, .SetPensionPreset { ee_bps: 800, er_bps: 500 })
+                    ui.kit.button(mut v, "pp3", "0% / 0%", bs, theme, .SetPensionPreset { ee_bps: 0, er_bps: 0 })
+                }
+                draw_caption(mut v, "pen_desc", "Scheme: ${pension_scheme_label(s.pension_scheme)}  •  Qualifying band £520–£4,189/mo", theme)
+            }
+        }
+
+        // Right column: Live Payslip Breakdown
+        v.col("results_col", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+            let r = s.last_result
+            if s.calc_error is .Some(err_msg) {
+                ui.kit.card_titled(mut v, "err_card", "Input needs attention", err_msg, .Outlined, theme) { mut v =>
+                    ui.kit.badge(mut v, "err_badge", "Calculation paused", .Danger, theme)
+                }
+            }
+
+            // Hero Net Take-Home Pay card
+            ui.kit.card_toned(mut v, "hero_card", .Elevated, theme) { mut v =>
+                v.row("hero_top", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    ui.kit.section_heading(mut v, "hero_lbl", "NET TAKE-HOME PAY", theme)
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    ui.kit.badge(mut v, "freq_badge", s.last_input.frequency.label(), .Link, theme)
+                }
+                let net_st = v.style(ui.Style {
+                    font: ui.Font.sized(38.0, ui.FACE_BOLD)
+                    color: .Some(color_net_green())
+                })
+                v.text("net_hero", format_pence(r.net_pay_pence), net_st)
+                draw_caption(
+                    mut v,
+                    "hero_sub",
+                    "Gross ${format_pence(r.gross_pay_pence)}  •  Tax code ${s.last_input.tax_code}${if s.last_input.w1m1 { " W1/M1" } else { "" }}  •  Total deductions ${format_pence(r.total_deductions_pence)}",
+                    theme,
+                )
+            }
+
+            // Detailed employee breakdown card
+            ui.kit.card_titled(
+                mut v,
+                "bd_card",
+                "Employee Payslip Breakdown",
+                "Exact-percentage NI rounding (SSCR reg 12) and whole-pound loan floor (reg 44)",
+                .Default,
+                theme,
+            ) { mut v =>
+                draw_kv_row(mut v, "r_gross", "Gross Pay", format_pence(r.gross_pay_pence), t.text, true, theme)
+                if r.taxable_pay_pence != r.gross_pay_pence {
+                    draw_kv_row(mut v, "r_taxable", "Taxable Pay (after net-pay pension)", format_pence(r.taxable_pay_pence), t.muted, false, theme)
+                }
+                ui.kit.divider_h(mut v, "d1", theme)
+
+                let tax_label = if r.tax_capped { "PAYE Income Tax (50% cap applied)" } else { "PAYE Income Tax" }
+                draw_kv_row(mut v, "r_tax", tax_label, format_deduction_pence(r.paye_tax_pence), color_deduction_coral(), false, theme)
+                draw_kv_row(mut v, "r_eeni", "Employee NI (Cat ${s.last_input.ni_category.letter()})", format_deduction_pence(r.employee_ni_pence), color_deduction_coral(), false, theme)
+
+                let sl_lbl = match s.last_input.student_loan {
+                    .None => "Student Loan (None)"
+                    p => "Student Loan (${p.label()})"
+                }
+                draw_kv_row(mut v, "r_sl", sl_lbl, format_deduction_pence(r.student_loan_pence), if r.student_loan_pence > 0 { color_deduction_coral() } else { t.muted }, false, theme)
+                draw_kv_row(mut v, "r_pgl", "Postgraduate Loan", format_deduction_pence(r.postgrad_loan_pence), if r.postgrad_loan_pence > 0 { color_deduction_coral() } else { t.muted }, false, theme)
+                draw_kv_row(mut v, "r_pen_ee", "Pension Cash (Employee)", format_deduction_pence(r.pension_ee_cash_pence), if r.pension_ee_cash_pence > 0 { color_deduction_coral() } else { t.muted }, false, theme)
+                if r.pension_relief_pence > 0 {
+                    draw_caption(
+                        mut v,
+                        "r_pen_note",
+                        "Qualifying earnings ${format_pence(r.pension_qualifying_pence)}  •  Gross EE ${format_pence(r.pension_ee_gross_pence)} (${format_pence(r.pension_ee_cash_pence)} cash + ${format_pence(r.pension_relief_pence)} basic-rate tax relief)",
+                        theme,
+                    )
+                }
+
+                ui.kit.divider_h(mut v, "d2", theme)
+                draw_kv_row(mut v, "r_ded", "Total Deductions", format_pence(r.total_deductions_pence), t.text, false, theme)
+                draw_kv_row(mut v, "r_net", "Net Take-Home Pay", format_pence(r.net_pay_pence), color_net_green(), true, theme)
+            }
+
+            // Employer cost card
+            ui.kit.card_titled(
+                mut v,
+                "er_card",
+                "Employer Cost Summary",
+                "Secondary Class 1 NI at 15% above ST (£417/mo, £96/wk) plus employer pension",
+                .Subtle,
+                theme,
+            ) { mut v =>
+                draw_kv_row(mut v, "er_gross", "Employee Gross Pay", format_pence(r.gross_pay_pence), t.text, false, theme)
+                draw_kv_row(mut v, "er_ni", "Employer NI (Cat ${s.last_input.ni_category.letter()})", format_pence(r.employer_ni_pence), t.text, false, theme)
+                draw_kv_row(mut v, "er_pen", "Employer Pension Contribution", format_pence(r.pension_er_pence), t.text, false, theme)
+                ui.kit.divider_h(mut v, "d_er", theme)
+                draw_kv_row(mut v, "er_total", "Total Employer Cost", format_pence(r.total_employer_cost_pence), t.text, true, theme)
+            }
+
+            // NI bands & quick jump to XML
+            v.row("calc_footer", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                draw_caption(
+                    mut v,
+                    "ni_bands",
+                    "NI earnings: at LEL ${format_pence(r.ni_at_lel_pence)}  •  LEL→PT ${format_pence(r.ni_lel_to_pt_pence)}  •  PT→UEL ${format_pence(r.ni_pt_to_uel_pence)}",
+                    theme,
+                )
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                let p_bs = ui.kit.ButtonStyle { kind: .Primary, size: .Md }
+                ui.kit.button(mut v, "go_xml", "Preview RTI FPS XML →", p_bs, theme, .SetTab { tab: TAB_XML })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 2: Read-Only HMRC sqlite3.db Importer
+// ---------------------------------------------------------------------------
+
+priv fn draw_importer_tab(s: PayeAppState, mut v: ui.View<AppMsg>, theme: ui.tokens.Theme) {
+    let t = ui.Theme.dark()
+    v.col("import_root", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        // Safety banner + path picker
+        ui.kit.card_titled(
+            mut v,
+            "imp_card",
+            "HMRC Basic PAYE Tools Database Importer",
+            "Inspects sqlite3.db directly via pure-Blood bsqlite — zero writes, zero locks held",
+            .Default,
+            theme,
+        ) { mut v =>
+            v.row("ro_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                ui.kit.badge(mut v, "ro_banner", "Read-only — never modifies HMRC's database", .Ok, theme)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                match s.import_status {
+                    .Idle => ui.kit.badge(mut v, "st_idle", "Not inspected yet", .Neutral, theme)
+                    .Loaded { snapshot } => ui.kit.badge(mut v, "st_ok", "${snapshot.employers.len()} employer(s) • ${snapshot.employees.len()} employee(s)", .Ok, theme)
+                    .Failed { detail: _ } => ui.kit.badge(mut v, "st_err", "Open / query failed", .Danger, theme)
+                }
+            }
+
+            ui.kit.divider_h(mut v, "d_imp", theme)
+
+            ui.kit.section_heading(mut v, "db_lbl", "DATABASE PATH (sqlite3.db)", theme)
+            ui.kit.field(mut v, "db_path", "Path to HMRC sqlite3.db", s.db_path_field, theme, |move c| .EditDbPath { change: move c })
+            v.row("imp_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let prim = ui.kit.ButtonStyle { kind: .Primary, size: .Md }
+                let sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Md }
+                ui.kit.button(mut v, "btn_inspect", "Inspect Database", prim, theme, .InspectDb)
+                ui.kit.button(mut v, "btn_reset", "Reset to Default Path", sec, theme, .ResetDbPath)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                draw_caption(mut v, "default_hint", "Default: ${s.default_db_path}", theme)
+            }
+        }
+
+        // Status body
+        match s.import_status {
+            .Idle => {
+                ui.kit.card_titled(
+                    mut v,
+                    "idle_card",
+                    "Ready to inspect",
+                    "Click \"Inspect Database\" to read employer details, employees, tax codes, NI categories, and 2026–27 YTD totals from HMRC's sqlite3.db in strict read-only mode.",
+                    .Subtle,
+                    theme,
+                ) { mut v =>
+                    draw_caption(mut v, "idle_tables", "Tables read: bptrti_employer, employers_r26_employer, bptrti_employee, employees_r26_employeepayrolled, employee_ytd_data_r26_{payeytd,nicytd,slytd}", theme)
+                }
+            }
+            .Failed { detail } => {
+                ui.kit.card_titled(mut v, "fail_card", "Could not inspect database", detail, .Outlined, theme) { mut v =>
+                    ui.kit.badge(mut v, "fail_b", "Read-only check aborted safely", .Danger, theme)
+                }
+            }
+            .Loaded { snapshot } => {
+                // Employer Details
+                ui.kit.card_titled(
+                    mut v,
+                    "er_list_card",
+                    "Imported Employers (${snapshot.employers.len()})",
+                    "Source: ${snapshot.source_path}",
+                    .Default,
+                    theme,
+                ) { mut v =>
+                    if snapshot.employers.is_empty() {
+                        draw_caption(mut v, "no_er", "No employer records found (this is expected for HMRC's blank starter sqlite3.db).", theme)
+                    } else {
+                        for i in 0..snapshot.employers.len() {
+                            let er = snapshot.employers[i]
+                            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                if i > 0u64 {
+                                    ui.kit.divider_h(mut v, "div", theme)
+                                }
+                                v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                    let name_st = v.style(ui.Style {
+                                        font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD)
+                                        color: .Some(t.text)
+                                    })
+                                    v.text("name", if er.name.is_empty() { "(Unnamed employer)" } else { er.name }, name_st)
+                                    ui.kit.badge(mut v, "paye", "PAYE ${er.paye_ref}", .Link, theme)
+                                    if !er.accounts_office_ref.is_empty() {
+                                        ui.kit.badge(mut v, "ao", "AO ${er.accounts_office_ref}", .Neutral, theme)
+                                    }
+                                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                                    ui.kit.badge(mut v, "ty", "r${er.tax_year}", .Neutral, theme)
+                                }
+                                draw_caption(
+                                    mut v,
+                                    "meta",
+                                    "Postcode: ${if er.postcode.is_empty() { "—" } else { er.postcode }}  •  SA UTR: ${if er.sa_utr.is_empty() { "—" } else { er.sa_utr }}  •  Co Tax Ref: ${if er.co_tax_ref.is_empty() { "—" } else { er.co_tax_ref }}",
+                                    theme,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Employees Table
+                ui.kit.card_titled(
+                    mut v,
+                    "emp_list_card",
+                    "Imported Employees (${snapshot.employees.len()})",
+                    "2026–27 YTD Pay, PAYE Tax, and Class 1 NI",
+                    .Default,
+                    theme,
+                ) { mut v =>
+                    if snapshot.employees.is_empty() {
+                        draw_caption(mut v, "no_emp", "No employee records found in this database.", theme)
+                    } else {
+                        // Column header row
+                        let hdr_st = v.style(ui.Style {
+                            font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+                            color: .Some(t.muted)
+                        })
+                        let hdr_num_st = v.style(ui.Style {
+                            font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Right)
+                            color: .Some(t.muted)
+                        })
+                        v.row("tbl_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.text_box("h_emp", "EMPLOYEE", .Fill, .Hug, hdr_st)
+                            v.text_box("h_code", "TAX CODE", .Fixed { pt: 88.0 }, .Hug, hdr_st)
+                            v.text_box("h_ni", "NI", .Fixed { pt: 40.0 }, .Hug, hdr_st)
+                            v.text_box("h_pay", "YTD PAY", .Fixed { pt: 102.0 }, .Hug, hdr_num_st)
+                            v.text_box("h_tax", "YTD TAX", .Fixed { pt: 102.0 }, .Hug, hdr_num_st)
+                            v.text_box("h_eeni", "YTD EE NI", .Fixed { pt: 102.0 }, .Hug, hdr_num_st)
+                            v.text_box("h_erni", "YTD ER NI", .Fixed { pt: 102.0 }, .Hug, hdr_num_st)
+                            v.text_box("h_act", "", .Fixed { pt: 92.0 }, .Hug, hdr_st)
+                        }
+                        ui.kit.divider_h(mut v, "tbl_div", theme)
+
+                        for i in 0..snapshot.employees.len() {
+                            let emp = snapshot.employees[i]
+                            let row_bg = if i % 2u64 == 1u64 { color_row_alt() } else { ui.Color.clear() }
+                            let row_st = v.style(ui.Style {
+                                bg: .Some(row_bg)
+                                pad: ui.Insets.xy(4.0, 6.0)
+                                radius: 4.0
+                            })
+                            let cell_st = v.style(ui.Style {
+                                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                                color: .Some(t.text)
+                            })
+                            let mono_st = v.style(ui.Style {
+                                font: ui.Font.sized(12.0, ui.FACE_MONO)
+                                color: .Some(t.text)
+                            })
+                            let num_st = v.style(ui.Style {
+                                font: ui.Font.aligned(12.0, ui.FACE_MONO, .Right)
+                                color: .Some(t.text)
+                            })
+                            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+                                v.col("c_name", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                    let display_name = emp.full_name()
+                                    v.text("nm", if display_name.is_empty() { emp.payroll_id } else { display_name }, cell_st)
+                                    draw_caption(mut v, "sub", "ID ${emp.payroll_id}  •  NINO ${if emp.nino.is_empty() { "—" } else { emp.nino }}", theme)
+                                }
+                                let code_disp = if emp.w1m1 { "${emp.tax_code} X" } else { emp.tax_code }
+                                v.text_box("c_code", code_disp, .Fixed { pt: 88.0 }, .Hug, mono_st)
+                                v.text_box("c_ni", emp.ni_letter, .Fixed { pt: 40.0 }, .Hug, mono_st)
+                                v.text_box("c_pay", format_pence(emp.ytd_pay_pence), .Fixed { pt: 102.0 }, .Hug, num_st)
+                                v.text_box("c_tax", format_pence(emp.ytd_tax_pence), .Fixed { pt: 102.0 }, .Hug, num_st)
+                                v.text_box("c_eeni", format_pence(emp.ytd_ee_ni_pence), .Fixed { pt: 102.0 }, .Hug, num_st)
+                                v.text_box("c_erni", format_pence(emp.ytd_er_ni_pence), .Fixed { pt: 102.0 }, .Hug, num_st)
+                                let load_bs = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+                                ui.kit.button(mut v, "load_btn", "Use in Calc", load_bs, theme, .LoadEmployee { ix: i })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 3: RTI FPS XML Preview
+// ---------------------------------------------------------------------------
+
+priv fn draw_xml_tab(s: PayeAppState, mut v: ui.View<AppMsg>, theme: ui.tokens.Theme) {
+    let t = ui.Theme.dark()
+    v.col("xml_root", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        // Prominent awaiting-certification banner
+        ui.kit.card_titled(
+            mut v,
+            "xml_banner",
+            "GovTalk v2.0 Full Payment Submission (2026–27) Preview",
+            "Namespace: ${FPS_NAMESPACE_2026_27}",
+            .Default,
+            theme,
+        ) { mut v =>
+            v.row("xml_badges", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                ui.kit.badge(mut v, "prev_b", "Preview only — awaiting HMRC 4-digit Vendor ID & ETS certification", .Warn, theme)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                ui.kit.badge(mut v, "vid_b", "VendorID: ${PREVIEW_VENDOR_ID}", .Neutral, theme)
+            }
+            ui.kit.divider_h(mut v, "d_xml", theme)
+            draw_caption(
+                mut v,
+                "xml_meta",
+                "Employer: ${s.fps_employer.employer_name} (${s.fps_employer.tax_office_number}/${s.fps_employer.tax_office_reference})  •  Employee: ${s.fps_employee.forename} ${s.fps_employee.surname} (${s.fps_employee.payroll_id})  •  Net ${format_pence(s.last_result.net_pay_pence)}  •  ${PREVIEW_VENDOR_NOTE}",
+                theme,
+            )
+            v.row("xml_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+                ui.kit.button(mut v, "back_calc", "← Back to Calculator", sec, theme, .SetTab { tab: TAB_CALC })
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                let lines = s.cached_xml.lines()
+                draw_caption(mut v, "line_cnt", "${lines.len()} lines  •  ${s.cached_xml.len()} bytes", theme)
+            }
+        }
+
+        // Monospace formatted XML surface
+        let code_box_st = v.style(ui.Style {
+            bg: .Some(color_xml_bg())
+            border_w: 1.0
+            border: .Some(t.border)
+            radius: 8.0
+            pad: ui.Insets.all(16.0)
+        })
+        let ln_st = v.style(ui.Style {
+            font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right)
+            color: .Some(t.subtle)
+        })
+        let code_st = v.style(ui.Style {
+            font: ui.Font.sized(11.5, ui.FACE_MONO)
+            color: .Some(color_xml_ink())
+        })
+        let tag_st = v.style(ui.Style {
+            font: ui.Font.sized(11.5, ui.FACE_MONO)
+            color: .Some(color_xml_tag())
+        })
+
+        v.col("xml_code", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: code_box_st }) { mut v =>
+            let lines = s.cached_xml.lines()
+            for i in 0..lines.len() {
+                let line = lines[i]
+                let is_header = line.contains("VendorID") || line.contains("FullPaymentSubmission") || line.contains("GovTalkMessage") || line.contains("IRmark")
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Start }) { mut v =>
+                    v.text_box("ln", "${i + 1u64}", .Fixed { pt: 34.0 }, .Hug, ln_st)
+                    v.text("tx", line, if is_header { tag_st } else { code_st })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Root View
+// ---------------------------------------------------------------------------
+
+pub fn app_draw(s: PayeAppState, mut v: ui.View<AppMsg>) {
+    let theme = ui.tokens.Theme.Dark
+    let t = ui.Theme.dark()
+    let bg_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        corners: .Sharp
+    })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        draw_header(s, mut v, theme)
+        ui.kit.divider_h(mut v, "hdr_rule", theme)
+        v.scroll("body_scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: v.style(ui.Style { pad: ui.Insets.xy(24.0, 20.0) }) }) { mut v =>
+            match s.active_tab {
+                0u64 => draw_calc_tab(s, mut v, theme)
+                1u64 => draw_importer_tab(s, mut v, theme)
+                _ => draw_xml_tab(s, mut v, theme)
+            }
+        }
+    }
+}

@@ -1,0 +1,709 @@
+namespace paye_native
+
+/// Errors produced by the PAYE calculation engine.
+@derive(Copy, std.Eq, std.Show)
+pub enum CalcError {
+    InvalidTaxCode,
+    InvalidPeriod,
+}
+
+/// Parsed structure of a UK PAYE tax code.
+@derive(Copy, std.Eq, std.Show)
+pub enum TaxCodeKind {
+    /// Standard tax-free allowance code (e.g. 1257L, 1383M, 1131N, 1257T).
+    /// Payload is the numeric code (e.g. 1257 -> £12,570.00 annual allowance).
+    StandardAllowance(i64),
+    /// Negative allowance K code (e.g. K500 -> £5,000.00 added to taxable pay).
+    KCode(i64),
+    /// Zero personal allowance with progressive tax bands (0T, S0T, C0T).
+    ZeroAllowance,
+    /// Flat percentage rate on all taxable pay (BR/SBR/CBR=20, D0=40, D1=45, SD0=21, SD1=42, SD2=45, SD3=48).
+    FlatRate(i64),
+    /// No tax deducted (NT).
+    NoTax,
+}
+
+/// Fully parsed UK PAYE tax code with jurisdiction and basis.
+@derive(Copy, std.Eq, std.Show)
+pub struct TaxCode {
+    pub tax_region: TaxRegion,
+    pub kind: TaxCodeKind,
+    pub w1m1: bool,
+}
+
+/// Result of a PAYE income tax calculation.
+@derive(Copy, std.Eq, std.Show)
+pub struct PayeResult {
+    pub taxable_pay_pence: i64,
+    pub tax_due_pence: i64,
+    pub cumulative_tax_pence: i64,
+    pub capped_by_regulatory_limit: bool,
+}
+
+/// Result of a Class 1 National Insurance calculation.
+@derive(Copy, std.Eq, std.Show)
+pub struct NiResult {
+    pub employee_ni_pence: i64,
+    pub employer_ni_pence: i64,
+    pub at_lel_pence: i64,
+    pub lel_to_pt_pence: i64,
+    pub pt_to_uel_pence: i64,
+}
+
+/// Result of a workplace pension calculation.
+@derive(Copy, std.Eq, std.Show)
+pub struct PensionResult {
+    pub qualifying_earnings_pence: i64,
+    pub employee_gross_pence: i64,
+    pub employee_cash_pence: i64,
+    pub basic_rate_relief_pence: i64,
+    pub employer_pence: i64,
+}
+
+/// Full payslip calculation inputs for a single 2026-27 pay period.
+@derive(std.Eq, std.Show)
+pub struct PayslipInput {
+    pub gross_pay_pence: i64,
+    pub frequency: PayFrequency = .Monthly,
+    pub period_number: i64 = 1,
+    pub tax_code: str = "1257L",
+    pub w1m1: bool = false,
+    pub ytd_taxable_pay_pence: i64 = 0,
+    pub ytd_tax_paid_pence: i64 = 0,
+    pub ni_category: NiCategory = .A,
+    pub director_method: DirectorNiMethod = .NonDirector,
+    pub ytd_ni_pay_pence: i64 = 0,
+    pub ytd_ee_ni_pence: i64 = 0,
+    pub ytd_er_ni_pence: i64 = 0,
+    pub student_loan: StudentLoanPlan = .None,
+    pub postgrad_loan: bool = false,
+    pub pension_scheme: PensionScheme = .ReliefAtSource,
+    pub pension_basis: PensionBasis = .QualifyingEarnings,
+    /// Employee gross pension percentage in basis points (500 = 5.00%).
+    pub pension_ee_bps: i64 = 500,
+    /// Employer pension percentage in basis points (300 = 3.00%).
+    pub pension_er_bps: i64 = 300,
+}
+
+/// Complete 2026-27 payslip calculation breakdown in exact integer pence.
+@derive(std.Eq, std.Show)
+pub struct PayslipResult {
+    pub gross_pay_pence: i64,
+    pub taxable_pay_pence: i64,
+    pub paye_tax_pence: i64,
+    pub tax_capped: bool,
+    pub employee_ni_pence: i64,
+    pub employer_ni_pence: i64,
+    pub ni_at_lel_pence: i64,
+    pub ni_lel_to_pt_pence: i64,
+    pub ni_pt_to_uel_pence: i64,
+    pub student_loan_pence: i64,
+    pub postgrad_loan_pence: i64,
+    pub pension_qualifying_pence: i64,
+    pub pension_ee_gross_pence: i64,
+    pub pension_ee_cash_pence: i64,
+    pub pension_relief_pence: i64,
+    pub pension_er_pence: i64,
+    pub total_deductions_pence: i64,
+    pub net_pay_pence: i64,
+    pub total_employer_cost_pence: i64,
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_non_neg_digits(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_i64()
+        if acc > 999_999 {
+            return .None
+        }
+    }
+    .Some(acc)
+}
+
+/// Parse a 2026-27 UK PAYE tax code string into a strongly typed `TaxCode`.
+///
+/// Supports: `1257L`, `S1257L`, `C1257L`, `1383M`, `1131N`, `1257T`,
+/// `BR`, `SBR`, `CBR`, `D0`, `D1`, `CD0`, `CD1`, `SD0`, `SD1`, `SD2`, `SD3`,
+/// `0T`, `S0T`, `C0T`, `NT`, `K<n>`, `SK<n>`, `CK<n>`, plus optional trailing
+/// `W1`, `M1`, or `X` basis markers.
+pub fn parse_tax_code(raw: str, w1m1: bool) -> TaxCode fails { CalcError } {
+    let s = ascii_upper(raw.trim())
+    if s.is_empty() {
+        fail .InvalidTaxCode
+    }
+
+    // Handle optional trailing W1 / M1 / X markers separated by space or attached.
+    let basis_w1m1 = w1m1
+    let body = s
+    if body.ends_with(" W1") || body.ends_with(" M1") {
+        basis_w1m1 = true
+        body = body[0..body.len() - 3].trim()
+    } else if body.ends_with("W1") || body.ends_with("M1") {
+        basis_w1m1 = true
+        body = body[0..body.len() - 2].trim()
+    } else if body.ends_with(" X") {
+        basis_w1m1 = true
+        body = body[0..body.len() - 2].trim()
+    } else if body.len() > 2 && body.ends_with("X") {
+        basis_w1m1 = true
+        body = body[0..body.len() - 1].trim()
+    }
+
+    if body.is_empty() {
+        fail .InvalidTaxCode
+    }
+
+    if body == "NT" {
+        return TaxCode { tax_region: .RUK, kind: .NoTax, w1m1: basis_w1m1 }
+    }
+
+    // Extract optional regional prefix S (Scotland) or C (Wales).
+    let tax_region: TaxRegion = .RUK
+    let first = body.byte(0)
+    let core: str = if first == 'S' {
+        tax_region = .Scotland
+        body[1..body.len()].clone()
+    } else if first == 'C' {
+        tax_region = .Wales
+        body[1..body.len()].clone()
+    } else {
+        body.clone()
+    }
+
+    if core.is_empty() {
+        fail .InvalidTaxCode
+    }
+
+    if core == "BR" {
+        return TaxCode { tax_region, kind: .FlatRate(20), w1m1: basis_w1m1 }
+    }
+    if core == "0T" {
+        return TaxCode { tax_region, kind: .ZeroAllowance, w1m1: basis_w1m1 }
+    }
+
+    // Flat D codes depend on jurisdiction (Scotland uses SD0=21%, SD1=42%, SD2=45%, SD3=48%).
+    if core == "D0" {
+        let rate: i64 = match tax_region {
+            .Scotland => 21,
+            .RUK | .Wales => 40,
+        }
+        return TaxCode { tax_region, kind: .FlatRate(rate), w1m1: basis_w1m1 }
+    }
+    if core == "D1" {
+        let rate: i64 = match tax_region {
+            .Scotland => 42,
+            .RUK | .Wales => 45,
+        }
+        return TaxCode { tax_region, kind: .FlatRate(rate), w1m1: basis_w1m1 }
+    }
+    if core == "D2" {
+        if tax_region is .Scotland {
+            return TaxCode { tax_region, kind: .FlatRate(45), w1m1: basis_w1m1 }
+        }
+        fail .InvalidTaxCode
+    }
+    if core == "D3" {
+        if tax_region is .Scotland {
+            return TaxCode { tax_region, kind: .FlatRate(48), w1m1: basis_w1m1 }
+        }
+        fail .InvalidTaxCode
+    }
+
+    // K codes: K<n>, SK<n>, CK<n>
+    if core.byte(0) == 'K' {
+        let digits = core[1..core.len()].clone()
+        let .Some(num) = parse_non_neg_digits(digits) else {
+            fail .InvalidTaxCode
+        }
+        return TaxCode { tax_region, kind: .KCode(num), w1m1: basis_w1m1 }
+    }
+
+    // Standard numeric suffix codes: L, M, N, T (e.g. 1257L, 1383M, 1131N, 1257T)
+    let last = core.byte(core.len() - 1)
+    if last == 'L' || last == 'M' || last == 'N' || last == 'T' {
+        let digits = core[0..core.len() - 1].clone()
+        let .Some(num) = parse_non_neg_digits(digits) else {
+            fail .InvalidTaxCode
+        }
+        if num == 0 && last == 'T' {
+            return TaxCode { tax_region, kind: .ZeroAllowance, w1m1: basis_w1m1 }
+        }
+        return TaxCode { tax_region, kind: .StandardAllowance(num), w1m1: basis_w1m1 }
+    }
+
+    fail .InvalidTaxCode
+}
+
+/// Progressive tax on scaled cumulative taxable pay (`taxable_x_n = cum_taxable_pence * periods_per_year`).
+/// Returns cumulative tax in whole pence (truncated toward zero per HMRC PAYE rules).
+priv fn progressive_tax_pence(tax_region: TaxRegion, taxable_x_n: i64, period: i64, periods_per_year: i64) -> i64 {
+    if taxable_x_n <= 0 {
+        return 0
+    }
+    let bands = tax_bands_2026(tax_region)
+    let scaled_tax: i64 = 0
+    for band in bands {
+        let lo_scaled = band.lower_pence * period
+        if taxable_x_n <= lo_scaled {
+            break
+        }
+        let slice_x_n: i64 = if band.upper_pence < 0 {
+            taxable_x_n - lo_scaled
+        } else {
+            let hi_scaled = band.upper_pence * period
+            let capped = if taxable_x_n < hi_scaled { taxable_x_n } else { hi_scaled }
+            capped - lo_scaled
+        }
+        if slice_x_n > 0 {
+            scaled_tax += slice_x_n * band.rate_pct
+        }
+    }
+    scaled_tax / (100 * periods_per_year)
+}
+
+/// Calculate 2026-27 PAYE income tax (cumulative or W1/M1 non-cumulative, with 50% regulatory cap).
+pub fn calculate_paye(
+    code: TaxCode,
+    freq: PayFrequency,
+    period_number: i64,
+    period_taxable_pay_pence: i64,
+    ytd_taxable_pay_pence: i64,
+    ytd_tax_paid_pence: i64,
+) -> PayeResult fails { CalcError } {
+    let n = freq.periods_per_year()
+    if period_number < 1 || period_number > n {
+        fail .InvalidPeriod
+    }
+
+    if code.kind is .NoTax {
+        let cum_pay = if code.w1m1 { period_taxable_pay_pence } else { ytd_taxable_pay_pence + period_taxable_pay_pence }
+        return PayeResult {
+            taxable_pay_pence: cum_pay,
+            tax_due_pence: 0,
+            cumulative_tax_pence: if code.w1m1 { 0 } else { ytd_tax_paid_pence },
+            capped_by_regulatory_limit: false,
+        }
+    }
+
+    let eff_period: i64 = if code.w1m1 { 1 } else { period_number }
+    let eff_ytd_pay: i64 = if code.w1m1 { 0 } else { ytd_taxable_pay_pence }
+    let eff_ytd_tax: i64 = if code.w1m1 { 0 } else { ytd_tax_paid_pence }
+    let cum_pay = eff_ytd_pay + period_taxable_pay_pence
+
+    let raw_cum_tax: i64 = match code.kind {
+        .NoTax => 0,
+        .FlatRate(rate_pct) => {
+            if cum_pay <= 0 {
+                0
+            } else {
+                (cum_pay * rate_pct) / 100
+            }
+        },
+        .ZeroAllowance => {
+            let taxable_x_n = cum_pay * n
+            progressive_tax_pence(code.tax_region, taxable_x_n, eff_period, n)
+        },
+        .StandardAllowance(num) => {
+            let annual_allowance_pence = num * 1_000
+            let taxable_x_n = cum_pay * n - annual_allowance_pence * eff_period
+            progressive_tax_pence(code.tax_region, taxable_x_n, eff_period, n)
+        },
+        .KCode(num) => {
+            let annual_addition_pence = num * 1_000
+            let taxable_x_n = cum_pay * n + annual_addition_pence * eff_period
+            progressive_tax_pence(code.tax_region, taxable_x_n, eff_period, n)
+        },
+    }
+
+    let period_tax = raw_cum_tax - eff_ytd_tax
+    if code.w1m1 && period_tax < 0 {
+        period_tax = 0
+    }
+
+    // 50% regulatory override cap: tax deducted in any period cannot exceed 50% of gross taxable pay.
+    let capped = false
+    if period_tax > 0 {
+        let max_deduction = if period_taxable_pay_pence > 0 { period_taxable_pay_pence / 2 } else { 0 }
+        if period_tax > max_deduction {
+            period_tax = max_deduction
+            capped = true
+        }
+    }
+
+    PayeResult {
+        taxable_pay_pence: cum_pay,
+        tax_due_pence: period_tax,
+        cumulative_tax_pence: eff_ytd_tax + period_tax,
+        capped_by_regulatory_limit: capped,
+    }
+}
+
+/// SSCR reg 12 exact-percentage NI rounding: round to nearest penny, disregarding a half-penny or less.
+/// Input `num_bps` is non-negative `pence * basis_points` (denominator = 10_000).
+pub fn round_ni_reg12(num_bps: i64) -> i64 {
+    if num_bps <= 0 {
+        return 0
+    }
+    (num_bps + 4_999) / 10_000
+}
+
+priv fn band_width(pay: i64, lo: i64, hi: i64) -> i64 {
+    if pay <= lo {
+        return 0
+    }
+    let top = if pay < hi { pay } else { hi }
+    if top > lo { top - lo } else { 0 }
+}
+
+priv fn above_threshold(pay: i64, threshold: i64) -> i64 {
+    if pay > threshold { pay - threshold } else { 0 }
+}
+
+priv fn calc_ni_with_thresholds(cat: NiCategory, thresholds: NiThresholds, pay_pence: i64) -> NiResult {
+    if pay_pence <= 0 {
+        return NiResult {
+            employee_ni_pence: 0,
+            employer_ni_pence: 0,
+            at_lel_pence: 0,
+            lel_to_pt_pence: 0,
+            pt_to_uel_pence: 0,
+        }
+    }
+
+    let rates = ni_rates_2026(cat)
+
+    // Employee NI: PT..UEL at ee_main_bps, above UEL at ee_above_uel_bps.
+    let ee_band1 = band_width(pay_pence, thresholds.pt_pence, thresholds.uel_pence)
+    let ee_band2 = above_threshold(pay_pence, thresholds.uel_pence)
+    let ee_num = ee_band1 * rates.ee_main_bps + ee_band2 * rates.ee_above_uel_bps
+    let ee_ni = round_ni_reg12(ee_num)
+
+    // Employer NI: ST..UST at er_main_bps, above UST at er_above_ust_bps.
+    let er_band1 = band_width(pay_pence, thresholds.st_pence, thresholds.ust_pence)
+    let er_band2 = above_threshold(pay_pence, thresholds.ust_pence)
+    let er_num = er_band1 * rates.er_main_bps + er_band2 * rates.er_above_ust_bps
+    let er_ni = round_ni_reg12(er_num)
+
+    // HMRC RTI NI earnings bands (only populated when pay >= LEL).
+    let at_lel: i64 = if pay_pence >= thresholds.lel_pence { thresholds.lel_pence } else { 0 }
+    let lel_to_pt: i64 = if pay_pence >= thresholds.lel_pence {
+        band_width(pay_pence, thresholds.lel_pence, thresholds.pt_pence)
+    } else {
+        0
+    }
+    let pt_to_uel: i64 = if pay_pence >= thresholds.lel_pence {
+        band_width(pay_pence, thresholds.pt_pence, thresholds.uel_pence)
+    } else {
+        0
+    }
+
+    NiResult {
+        employee_ni_pence: ee_ni,
+        employer_ni_pence: er_ni,
+        at_lel_pence: at_lel,
+        lel_to_pt_pence: lel_to_pt,
+        pt_to_uel_pence: pt_to_uel,
+    }
+}
+
+/// Calculate 2026-27 Class 1 National Insurance for a standard pay period.
+pub fn calculate_ni(cat: NiCategory, freq: PayFrequency, nicable_pay_pence: i64) -> NiResult {
+    let thresholds = ni_thresholds_2026(freq)
+    calc_ni_with_thresholds(cat, thresholds, nicable_pay_pence)
+}
+
+/// Calculate 2026-27 Class 1 National Insurance using the Director Annual Method (`AN`).
+/// Uses annual NI thresholds against cumulative YTD NICable earnings minus prior NI paid.
+pub fn calculate_director_annual_ni(
+    cat: NiCategory,
+    nicable_pay_pence: i64,
+    ytd_ni_pay_pence: i64,
+    ytd_ee_ni_pence: i64,
+    ytd_er_ni_pence: i64,
+) -> NiResult {
+    let annual = ni_thresholds_annual_2026()
+    let cum_pay = ytd_ni_pay_pence + nicable_pay_pence
+    let cum_res = calc_ni_with_thresholds(cat, annual, cum_pay)
+    let period_ee = cum_res.employee_ni_pence - ytd_ee_ni_pence
+    let period_er = cum_res.employer_ni_pence - ytd_er_ni_pence
+    NiResult {
+        employee_ni_pence: period_ee,
+        employer_ni_pence: period_er,
+        at_lel_pence: cum_res.at_lel_pence,
+        lel_to_pt_pence: cum_res.lel_to_pt_pence,
+        pt_to_uel_pence: cum_res.pt_to_uel_pence,
+    }
+}
+
+/// Calculate 2026-27 Student Loan deduction (9%), always floored to whole pounds (reg 44).
+pub fn calculate_student_loan(plan: StudentLoanPlan, freq: PayFrequency, nicable_pay_pence: i64) -> i64 {
+    if plan is .None {
+        return 0
+    }
+    let threshold = student_loan_threshold_2026(plan, freq)
+    if nicable_pay_pence <= threshold {
+        return 0
+    }
+    let excess = nicable_pay_pence - threshold
+    let whole_pounds = (excess * STUDENT_LOAN_RATE_PCT) / 10_000
+    whole_pounds * 100
+}
+
+/// Calculate 2026-27 Postgraduate Loan deduction (6%), always floored to whole pounds (reg 44).
+pub fn calculate_postgrad_loan(active: bool, freq: PayFrequency, nicable_pay_pence: i64) -> i64 {
+    if !active {
+        return 0
+    }
+    let threshold = postgrad_loan_threshold_2026(freq)
+    if nicable_pay_pence <= threshold {
+        return 0
+    }
+    let excess = nicable_pay_pence - threshold
+    let whole_pounds = (excess * POSTGRAD_LOAN_RATE_PCT) / 10_000
+    whole_pounds * 100
+}
+
+priv fn round_half_up_div(num: i64, den: i64) -> i64 {
+    if num <= 0 {
+        return 0
+    }
+    (num + den / 2) / den
+}
+
+/// Calculate 2026-27 Workplace Pension contributions (Relief-at-Source vs Net-Pay).
+pub fn calculate_pension(
+    scheme: PensionScheme,
+    basis: PensionBasis,
+    freq: PayFrequency,
+    gross_pay_pence: i64,
+    ee_bps: i64,
+    er_bps: i64,
+) -> PensionResult {
+    if scheme is .None || gross_pay_pence <= 0 {
+        return PensionResult {
+            qualifying_earnings_pence: 0,
+            employee_gross_pence: 0,
+            employee_cash_pence: 0,
+            basic_rate_relief_pence: 0,
+            employer_pence: 0,
+        }
+    }
+
+    let qualifying: i64 = match basis {
+        .TotalPay => gross_pay_pence,
+        .QualifyingEarnings => {
+            let band = pension_qualifying_band_2026(freq)
+            band_width(gross_pay_pence, band.lower_pence, band.upper_pence)
+        },
+    }
+
+    let ee_gross = round_half_up_div(qualifying * ee_bps, 10_000)
+    let er_pence = round_half_up_div(qualifying * er_bps, 10_000)
+
+    match scheme {
+        .None => PensionResult {
+            qualifying_earnings_pence: 0,
+            employee_gross_pence: 0,
+            employee_cash_pence: 0,
+            basic_rate_relief_pence: 0,
+            employer_pence: 0,
+        },
+        .ReliefAtSource => {
+            let ee_cash = round_half_up_div(ee_gross * 80, 100)
+            let relief = ee_gross - ee_cash
+            PensionResult {
+                qualifying_earnings_pence: qualifying,
+                employee_gross_pence: ee_gross,
+                employee_cash_pence: ee_cash,
+                basic_rate_relief_pence: relief,
+                employer_pence: er_pence,
+            }
+        },
+        .NetPay => PensionResult {
+            qualifying_earnings_pence: qualifying,
+            employee_gross_pence: ee_gross,
+            employee_cash_pence: ee_gross,
+            basic_rate_relief_pence: 0,
+            employer_pence: er_pence,
+        },
+    }
+}
+
+/// Run a complete 2026-27 UK payslip calculation: Pension -> PAYE -> Class 1 NI -> Student/Postgrad Loans -> Net Pay.
+pub fn calculate_payslip(input: PayslipInput) -> PayslipResult fails { CalcError } {
+    let code = parse_tax_code(input.tax_code, input.w1m1)?
+
+    let pension = calculate_pension(
+        input.pension_scheme,
+        input.pension_basis,
+        input.frequency,
+        input.gross_pay_pence,
+        input.pension_ee_bps,
+        input.pension_er_bps,
+    )
+
+    // Net-Pay pension reduces taxable pay for PAYE; Relief-at-Source does not.
+    let period_taxable: i64 = match input.pension_scheme {
+        .NetPay => {
+            let reduced = input.gross_pay_pence - pension.employee_gross_pence
+            if reduced > 0 { reduced } else { 0 }
+        },
+        .None | .ReliefAtSource => input.gross_pay_pence,
+    }
+
+    let paye = calculate_paye(
+        code,
+        input.frequency,
+        input.period_number,
+        period_taxable,
+        input.ytd_taxable_pay_pence,
+        input.ytd_tax_paid_pence,
+    )?
+
+    let ni = match input.director_method {
+        .NonDirector => calculate_ni(input.ni_category, input.frequency, input.gross_pay_pence),
+        .Annual => calculate_director_annual_ni(
+            input.ni_category,
+            input.gross_pay_pence,
+            input.ytd_ni_pay_pence,
+            input.ytd_ee_ni_pence,
+            input.ytd_er_ni_pence,
+        ),
+    }
+
+    let sl = calculate_student_loan(input.student_loan, input.frequency, input.gross_pay_pence)
+    let pgl = calculate_postgrad_loan(input.postgrad_loan, input.frequency, input.gross_pay_pence)
+
+    let total_deductions = paye.tax_due_pence + ni.employee_ni_pence + sl + pgl + pension.employee_cash_pence
+    let net_pay = input.gross_pay_pence - total_deductions
+    let total_employer_cost = input.gross_pay_pence + ni.employer_ni_pence + pension.employer_pence
+
+    PayslipResult {
+        gross_pay_pence: input.gross_pay_pence,
+        taxable_pay_pence: period_taxable,
+        paye_tax_pence: paye.tax_due_pence,
+        tax_capped: paye.capped_by_regulatory_limit,
+        employee_ni_pence: ni.employee_ni_pence,
+        employer_ni_pence: ni.employer_ni_pence,
+        ni_at_lel_pence: ni.at_lel_pence,
+        ni_lel_to_pt_pence: ni.lel_to_pt_pence,
+        ni_pt_to_uel_pence: ni.pt_to_uel_pence,
+        student_loan_pence: sl,
+        postgrad_loan_pence: pgl,
+        pension_qualifying_pence: pension.qualifying_earnings_pence,
+        pension_ee_gross_pence: pension.employee_gross_pence,
+        pension_ee_cash_pence: pension.employee_cash_pence,
+        pension_relief_pence: pension.basic_rate_relief_pence,
+        pension_er_pence: pension.employer_pence,
+        total_deductions_pence: total_deductions,
+        net_pay_pence: net_pay,
+        total_employer_cost_pence: total_employer_cost,
+    }
+}
+
+/// Format integer pence as British Sterling with thousands separators (e.g. `350000 -> "£3,500.00"`).
+pub fn format_pence(pence: i64) -> str {
+    let neg = pence < 0
+    let abs_p: i64 = if neg { -pence } else { pence }
+    let pounds = abs_p / 100
+    let rem = abs_p % 100
+
+    let pounds_buf = std.bytes.Bytes.new()
+    pounds_buf.push_i64(pounds)
+    let pounds_str = pounds_buf.to_str() ?? "0"
+
+    let out = std.bytes.Bytes.with_capacity(24)
+    if neg {
+        out.push_byte('-')
+    }
+    out.push_str("£")
+
+    let n = pounds_str.len()
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(pounds_str.byte(i))
+    }
+
+    out.push_byte('.')
+    if rem < 10 {
+        out.push_byte('0')
+    }
+    out.push_i64(rem)
+    out.to_str() ?? "£0.00"
+}
+
+/// Format integer pence as a plain 2-decimal string for HMRC RTI XML (e.g. `350000 -> "3500.00"`).
+pub fn format_decimal_pence(pence: i64) -> str {
+    let neg = pence < 0
+    let abs_p: i64 = if neg { -pence } else { pence }
+    let pounds = abs_p / 100
+    let rem = abs_p % 100
+
+    let out = std.bytes.Bytes.with_capacity(20)
+    if neg {
+        out.push_byte('-')
+    }
+    out.push_i64(pounds)
+    out.push_byte('.')
+    if rem < 10 {
+        out.push_byte('0')
+    }
+    out.push_i64(rem)
+    out.to_str() ?? "0.00"
+}
+
+/// Parse a user-entered pounds string (e.g. `"3500"`, `"3,500.50"`, `"£490.50"`) into exact integer pence.
+/// Uses `decimal.Decimal` — never floating-point.
+pub fn parse_pounds_to_pence(raw: str) -> Option<i64> {
+    let cleaned = std.bytes.Bytes.with_capacity(raw.len())
+    let trimmed = raw.trim()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        // Skip commas, spaces, and UTF-8 £ (0xC2 0xA3).
+        if b == ',' || b == ' ' {
+            i += 1
+        } else if b == 0xC2 && i + 1 < trimmed.len() && trimmed.byte(i + 1) == 0xA3 {
+            i += 2
+        } else {
+            cleaned.push_byte(b)
+            i += 1
+        }
+    }
+    let norm = cleaned.to_str() ?? ""
+    if norm.is_empty() {
+        return .None
+    }
+    try {
+        let d = decimal.Decimal.parse(norm)?
+        let scaled = decimal.Decimal.checked_mul(d, decimal.Decimal.ONE_HUNDRED)?
+        let rounded = decimal.Decimal.round_dp_with(scaled, 0, .HalfAwayFromZero)?
+        let pence = decimal.Decimal.to_i64_trunc(rounded)?
+        .Some(pence)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}

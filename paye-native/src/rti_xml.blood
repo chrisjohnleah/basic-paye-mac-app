@@ -1,0 +1,278 @@
+namespace paye_native
+
+/// Employer details for GovTalk v2.0 + HMRC RTI 2026-27 FPS XML preview.
+@derive(std.Eq, std.Show)
+pub struct FpsEmployerInfo {
+    pub tax_office_number: str = "120",
+    pub tax_office_reference: str = "AB12345",
+    pub accounts_office_ref: str = "120PA00012345",
+    pub employer_name: str = "Example Employer Ltd",
+    pub period_end_date: str = "2027-04-05",
+}
+
+/// Employee identity details for GovTalk v2.0 + HMRC RTI 2026-27 FPS XML preview.
+@derive(std.Eq, std.Show)
+pub struct FpsEmployeeInfo {
+    pub payroll_id: str = "EMP001",
+    pub nino: str = "AB123456C",
+    pub title: str = "Mr",
+    pub forename: str = "Alex",
+    pub surname: str = "Smith",
+    pub dob: str = "1990-05-15",
+    pub gender: str = "M",
+    pub payment_date: str = "2026-04-30",
+    pub hours_worked: str = "C",
+}
+
+/// Split a PAYE reference such as `"120/AB12345"` into `(tax_office_number, tax_office_reference)`.
+pub fn split_paye_ref(paye_ref: str) -> (str, str) {
+    let trimmed = paye_ref.trim()
+    let parts = trimmed.split("/")
+    if parts.len() >= 2 {
+        return (parts[0].trim(), parts[1].trim())
+    }
+    ("", trimmed)
+}
+
+priv fn push_text_elem(mut out: std.bytes.Bytes, indent: str, tag: str, value: str) {
+    out.push_str(indent)
+    out.push_byte('<')
+    out.push_str(tag)
+    out.push_byte('>')
+    xml.escape_text(mut out, value)
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_str(">\n")
+}
+
+priv struct XmlAttr {
+    name: str,
+    value: str,
+}
+
+priv fn push_attr_text_elem(
+    mut out: std.bytes.Bytes,
+    indent: str,
+    tag: str,
+    attr: XmlAttr,
+    value: str,
+) {
+    out.push_str(indent)
+    out.push_byte('<')
+    out.push_str(tag)
+    out.push_byte(' ')
+    out.push_str(attr.name)
+    out.push_str("=\"")
+    xml.escape_attr(mut out, attr.value)
+    out.push_str("\">")
+    xml.escape_text(mut out, value)
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_str(">\n")
+}
+
+/// Render a well-formed GovTalk v2.0 + HMRC `FullPaymentSubmission-2027-v1-0` XML preview string.
+///
+/// Clearly marks `VendorID` as `"0000"` (`TEST-PENDING-VENDOR-ID`) and `Product` as
+/// `"Basic PAYE Native (Preview)"`. Escapes all dynamic content via `xml.escape_text` / `xml.escape_attr`.
+pub fn render_fps_preview_xml(
+    employer: FpsEmployerInfo,
+    employee: FpsEmployeeInfo,
+    input: PayslipInput,
+    result: PayslipResult,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+
+    let ytd_taxable_after = input.ytd_taxable_pay_pence + result.taxable_pay_pence
+    let ytd_tax_after = input.ytd_tax_paid_pence + result.paye_tax_pence
+    let ytd_ni_pay_after = input.ytd_ni_pay_pence + result.gross_pay_pence
+    let ytd_ee_ni_after = input.ytd_ee_ni_pence + result.employee_ni_pence
+    let ytd_er_ni_after = input.ytd_er_ni_pence + result.employer_ni_pence
+    let total_ni_in_pd = result.employee_ni_pence + result.employer_ni_pence
+    let total_ni_ytd = ytd_ee_ni_after + ytd_er_ni_after
+
+    let period_buf = std.bytes.Bytes.new()
+    period_buf.push_i64(input.period_number)
+    let period_str = period_buf.to_str() ?? "1"
+
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!-- ")
+    out.push_str(PREVIEW_VENDOR_NOTE)
+    out.push_str(": Preview only — awaiting HMRC 4-digit Vendor ID and ETS certification -->\n")
+    out.push_str("<GovTalkMessage xmlns=\"")
+    xml.escape_attr(mut out, GOVTALK_NAMESPACE)
+    out.push_str("\">\n")
+
+    out.push_str("  <EnvelopeVersion>2.0</EnvelopeVersion>\n")
+    out.push_str("  <Header>\n")
+    out.push_str("    <MessageDetails>\n")
+    push_text_elem(mut out, "      ", "Class", "HMRC-PAYE-RTI-FPS")
+    push_text_elem(mut out, "      ", "Qualifier", "request")
+    push_text_elem(mut out, "      ", "Function", "submit")
+    push_text_elem(mut out, "      ", "CorrelationID", "")
+    push_text_elem(mut out, "      ", "Transformation", "XML")
+    push_text_elem(mut out, "      ", "GatewayTest", "1")
+    out.push_str("    </MessageDetails>\n")
+    out.push_str("    <SenderDetails>\n")
+    out.push_str("      <!-- Credentials intentionally omitted in preview mode -->\n")
+    out.push_str("    </SenderDetails>\n")
+    out.push_str("  </Header>\n")
+
+    out.push_str("  <GovTalkDetails>\n")
+    out.push_str("    <Keys>\n")
+    push_attr_text_elem(mut out, "      ", "Key", XmlAttr { name: "Type", value: "TaxOfficeNumber" }, employer.tax_office_number)
+    push_attr_text_elem(mut out, "      ", "Key", XmlAttr { name: "Type", value: "TaxOfficeReference" }, employer.tax_office_reference)
+    out.push_str("    </Keys>\n")
+    out.push_str("    <TargetDetails>\n")
+    push_text_elem(mut out, "      ", "Organisation", "HMRC")
+    out.push_str("    </TargetDetails>\n")
+    out.push_str("    <ChannelRouting>\n")
+    out.push_str("      <Channel>\n")
+    push_text_elem(mut out, "        ", "URI", PREVIEW_VENDOR_ID)
+    push_text_elem(mut out, "        ", "Product", PREVIEW_PRODUCT_NAME)
+    push_text_elem(mut out, "        ", "Version", PREVIEW_PRODUCT_VERSION)
+    out.push_str("      </Channel>\n")
+    out.push_str("      <VendorID>")
+    xml.escape_text(mut out, PREVIEW_VENDOR_ID)
+    out.push_str("</VendorID>\n")
+    out.push_str("    </ChannelRouting>\n")
+    out.push_str("  </GovTalkDetails>\n")
+
+    out.push_str("  <Body>\n")
+    out.push_str("    <IRenvelope xmlns=\"")
+    xml.escape_attr(mut out, FPS_NAMESPACE_2026_27)
+    out.push_str("\">\n")
+
+    out.push_str("      <IRheader>\n")
+    out.push_str("        <Keys>\n")
+    push_attr_text_elem(mut out, "          ", "Key", XmlAttr { name: "Type", value: "TaxOfficeNumber" }, employer.tax_office_number)
+    push_attr_text_elem(mut out, "          ", "Key", XmlAttr { name: "Type", value: "TaxOfficeReference" }, employer.tax_office_reference)
+    out.push_str("        </Keys>\n")
+    push_text_elem(mut out, "        ", "PeriodEnd", employer.period_end_date)
+    push_text_elem(mut out, "        ", "DefaultCurrency", "GBP")
+    out.push_str("        <Manifest>\n")
+    out.push_str("          <Contains>\n")
+    out.push_str("            <Reference>\n")
+    push_text_elem(mut out, "              ", "Namespace", FPS_NAMESPACE_2026_27)
+    push_text_elem(mut out, "              ", "SchemaVersion", FPS_SCHEMA_VERSION_2026_27)
+    push_text_elem(mut out, "              ", "TopElementName", "FullPaymentSubmission")
+    out.push_str("            </Reference>\n")
+    out.push_str("          </Contains>\n")
+    out.push_str("        </Manifest>\n")
+    push_attr_text_elem(mut out, "        ", "IRmark", XmlAttr { name: "Type", value: "generic" }, "PREVIEW-IRMARK-NOT-SUBMITTED")
+    push_text_elem(mut out, "        ", "Sender", "Employer")
+    out.push_str("      </IRheader>\n")
+
+    out.push_str("      <FullPaymentSubmission>\n")
+    out.push_str("        <EmpRefs>\n")
+    push_text_elem(mut out, "          ", "OfficeNo", employer.tax_office_number)
+    push_text_elem(mut out, "          ", "PayeRef", employer.tax_office_reference)
+    push_text_elem(mut out, "          ", "AORef", employer.accounts_office_ref)
+    out.push_str("        </EmpRefs>\n")
+    push_text_elem(mut out, "        ", "RelatedTaxYear", TAX_YEAR_RTI_CODE)
+
+    out.push_str("        <Employee>\n")
+    out.push_str("          <EmployeeDetails>\n")
+    if !employee.nino.is_empty() {
+        push_text_elem(mut out, "            ", "NINO", employee.nino)
+    }
+    out.push_str("            <Name>\n")
+    if !employee.title.is_empty() {
+        push_text_elem(mut out, "              ", "Ttl", employee.title)
+    }
+    push_text_elem(mut out, "              ", "Fore", employee.forename)
+    push_text_elem(mut out, "              ", "Sur", employee.surname)
+    out.push_str("            </Name>\n")
+    if !employee.dob.is_empty() {
+        push_text_elem(mut out, "            ", "BirthDate", employee.dob)
+    }
+    if !employee.gender.is_empty() {
+        push_text_elem(mut out, "            ", "Gender", employee.gender)
+    }
+    out.push_str("          </EmployeeDetails>\n")
+
+    out.push_str("          <Employment>\n")
+    push_text_elem(mut out, "            ", "PayId", employee.payroll_id)
+
+    out.push_str("            <FiguresToDate>\n")
+    push_text_elem(mut out, "              ", "TaxablePay", format_decimal_pence(ytd_taxable_after))
+    push_text_elem(mut out, "              ", "TotalTax", format_decimal_pence(ytd_tax_after))
+    if result.student_loan_pence > 0 {
+        push_text_elem(mut out, "              ", "StudentLoansTD", format_decimal_pence(result.student_loan_pence))
+    }
+    if result.postgrad_loan_pence > 0 {
+        push_text_elem(mut out, "              ", "PostgradLoansTD", format_decimal_pence(result.postgrad_loan_pence))
+    }
+    match input.pension_scheme {
+        .NetPay => {
+            push_text_elem(mut out, "              ", "EmpeePenContribnsPaidYTD", format_decimal_pence(result.pension_ee_gross_pence))
+        },
+        .ReliefAtSource => {
+            push_text_elem(mut out, "              ", "EmpeePenContribnsNotPaidYTD", format_decimal_pence(result.pension_ee_cash_pence))
+        },
+        .None => {},
+    }
+    out.push_str("            </FiguresToDate>\n")
+
+    out.push_str("            <Payment>\n")
+    push_text_elem(mut out, "              ", "PayFreq", input.frequency.rti_code())
+    push_text_elem(mut out, "              ", "PmtDate", employee.payment_date)
+    match input.frequency {
+        .Monthly => push_text_elem(mut out, "              ", "MonthNo", period_str),
+        .Weekly => push_text_elem(mut out, "              ", "WeekNo", period_str),
+    }
+    push_text_elem(mut out, "              ", "PeriodsCovered", "1")
+    push_text_elem(mut out, "              ", "HoursWorked", employee.hours_worked)
+    if input.w1m1 {
+        push_attr_text_elem(mut out, "              ", "TaxCode", XmlAttr { name: "BasisNonCumulative", value: "yes" }, input.tax_code)
+    } else {
+        push_text_elem(mut out, "              ", "TaxCode", input.tax_code)
+    }
+    push_text_elem(mut out, "              ", "TaxablePay", format_decimal_pence(result.taxable_pay_pence))
+    push_text_elem(mut out, "              ", "TaxDeductedOrRefunded", format_decimal_pence(result.paye_tax_pence))
+    if result.student_loan_pence > 0 {
+        let plan_code = input.student_loan.rti_code() ?? "01"
+        push_attr_text_elem(
+            mut out,
+            "              ",
+            "StudentLoanRecovered",
+            XmlAttr { name: "PlanType", value: plan_code },
+            format_decimal_pence(result.student_loan_pence),
+        )
+    }
+    if result.postgrad_loan_pence > 0 {
+        push_text_elem(mut out, "              ", "PostgradLoanRecovered", format_decimal_pence(result.postgrad_loan_pence))
+    }
+    match input.pension_scheme {
+        .NetPay => {
+            push_text_elem(mut out, "              ", "EmpeePenContribnsPaid", format_decimal_pence(result.pension_ee_gross_pence))
+        },
+        .ReliefAtSource => {
+            push_text_elem(mut out, "              ", "EmpeePenContribnsNotPaid", format_decimal_pence(result.pension_ee_cash_pence))
+        },
+        .None => {},
+    }
+    out.push_str("            </Payment>\n")
+
+    out.push_str("            <NIlettersAndValues>\n")
+    push_text_elem(mut out, "              ", "NIletter", input.ni_category.letter())
+    push_text_elem(mut out, "              ", "GrossEarningsForNICsInPd", format_decimal_pence(result.gross_pay_pence))
+    push_text_elem(mut out, "              ", "GrossEarningsForNICsYTD", format_decimal_pence(ytd_ni_pay_after))
+    push_text_elem(mut out, "              ", "AtLELYTD", format_decimal_pence(result.ni_at_lel_pence))
+    push_text_elem(mut out, "              ", "LELtoPTYTD", format_decimal_pence(result.ni_lel_to_pt_pence))
+    push_text_elem(mut out, "              ", "PTtoUELYTD", format_decimal_pence(result.ni_pt_to_uel_pence))
+    push_text_elem(mut out, "              ", "TotalEmpNICInPd", format_decimal_pence(total_ni_in_pd))
+    push_text_elem(mut out, "              ", "TotalEmpNICYTD", format_decimal_pence(total_ni_ytd))
+    push_text_elem(mut out, "              ", "EmpeeContribnsInPd", format_decimal_pence(result.employee_ni_pence))
+    push_text_elem(mut out, "              ", "EmpeeContribnsYTD", format_decimal_pence(ytd_ee_ni_after))
+    out.push_str("            </NIlettersAndValues>\n")
+
+    out.push_str("          </Employment>\n")
+    out.push_str("        </Employee>\n")
+    out.push_str("      </FullPaymentSubmission>\n")
+    out.push_str("    </IRenvelope>\n")
+    out.push_str("  </Body>\n")
+    out.push_str("</GovTalkMessage>\n")
+
+    out.to_str() ?? ""
+}

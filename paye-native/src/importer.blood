@@ -1,0 +1,470 @@
+namespace paye_native
+
+/// Errors returned when importing an HMRC Basic PAYE Tools `sqlite3.db` file.
+@derive(std.Eq, std.Show)
+pub enum ImportError {
+    OpenFailed { detail: str },
+    QueryFailed { detail: str },
+}
+
+/// Employer record imported from HMRC `bptrti_employer` + `employers_r26_employer`.
+@derive(std.Eq, std.Show)
+pub struct ImportedEmployer {
+    pub id: i64,
+    pub name: str,
+    pub paye_ref: str,
+    pub accounts_office_ref: str,
+    pub sa_utr: str,
+    pub co_tax_ref: str,
+    pub address1: str,
+    pub address2: str,
+    pub address3: str,
+    pub address4: str,
+    pub postcode: str,
+    pub tax_year: i64,
+    pub employer_nics: bool,
+}
+
+/// Employee + 2026-27 YTD snapshot imported from HMRC `sqlite3.db`.
+@derive(std.Eq, std.Show)
+pub struct ImportedEmployee {
+    pub id: i64,
+    pub employer_id: i64,
+    pub payroll_id: str,
+    pub title: str,
+    pub forename: str,
+    pub surname: str,
+    pub nino: str,
+    pub tax_code: str,
+    pub w1m1: bool,
+    pub ni_letter: str,
+    pub is_director: bool,
+    pub nic_method: str,
+    pub student_loan_plan: str,
+    pub postgrad_loan: bool,
+    pub pay_method: str,
+    pub ytd_pay_pence: i64,
+    pub ytd_tax_pence: i64,
+    pub ytd_ni_pay_pence: i64,
+    pub ytd_ee_ni_pence: i64,
+    pub ytd_er_ni_pence: i64,
+    pub ytd_student_loan_pence: i64,
+    pub ytd_postgrad_loan_pence: i64,
+    pub ytd_pension_paid_pence: i64,
+    pub ytd_pension_not_paid_pence: i64,
+}
+
+/// Convenience display name for an imported employee.
+pub fn ImportedEmployee.full_name(e: ImportedEmployee) -> str {
+    let out = std.bytes.Bytes.new()
+    if !e.title.is_empty() {
+        out.push_str(e.title)
+        out.push_byte(' ')
+    }
+    if !e.forename.is_empty() {
+        out.push_str(e.forename)
+    }
+    if !e.surname.is_empty() {
+        if !out.is_empty() {
+            out.push_byte(' ')
+        }
+        out.push_str(e.surname)
+    }
+    out.to_str() ?? ""
+}
+
+/// Read-only payroll snapshot loaded from an HMRC Basic PAYE Tools `sqlite3.db`.
+@derive(std.Eq, std.Show)
+pub struct PayrollSnapshot {
+    pub source_path: str,
+    pub read_only: bool,
+    pub employers: Vec<ImportedEmployer>,
+    pub employees: Vec<ImportedEmployee>,
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rows.cell(row, col) else {
+        return ""
+    }
+    match v {
+        .Text(bytes) => std.text.from_utf8_slice(bytes.view_of()) ?? "",
+        .Int(n) => {
+            let b = std.bytes.Bytes.new()
+            b.push_i64(n)
+            b.to_str() ?? ""
+        },
+        .Real(f) => {
+            try {
+                let d = decimal.Decimal.from_f64(f)?
+                d.to_str()
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => "0",
+            }
+        },
+        .Null | .Blob(_) => "",
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rows.cell(row, col) else {
+        return 0
+    }
+    match v {
+        .Int(n) => n,
+        .Text(bytes) => {
+            let s = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+            std.num.parse_i64(s.trim()) ?? 0
+        },
+        .Real(f) => {
+            try {
+                let d = decimal.Decimal.from_f64(f)?
+                decimal.Decimal.to_i64_trunc(d)?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        },
+        .Null | .Blob(_) => 0,
+    }
+}
+
+priv fn cell_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    let .Some(v) = rows.cell(row, col) else {
+        return false
+    }
+    match v {
+        .Int(n) => n != 0,
+        .Text(bytes) => {
+            let s = (std.text.from_utf8_slice(bytes.view_of()) ?? "").trim()
+            s == "1" || s == "true" || s == "True" || s == "TRUE"
+        },
+        .Real(f) => f != 0.0,
+        .Null | .Blob(_) => false,
+    }
+}
+
+/// Convert a SQLite decimal/numeric/text cell representing GBP pounds into exact integer pence.
+priv fn cell_pence(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rows.cell(row, col) else {
+        return 0
+    }
+    match v {
+        .Null | .Blob(_) => 0,
+        .Int(n) => n * 100,
+        .Text(bytes) => {
+            let s = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+            parse_pounds_to_pence(s) ?? 0
+        },
+        .Real(f) => {
+            try {
+                let d = decimal.Decimal.from_f64(f)?
+                let scaled = decimal.Decimal.checked_mul(d, decimal.Decimal.ONE_HUNDRED)?
+                let rounded = decimal.Decimal.round_dp_with(scaled, 0, .HalfAwayFromZero)?
+                decimal.Decimal.to_i64_trunc(rounded)?
+            } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        },
+    }
+}
+
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '$name' LIMIT 1"
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.query(sql)
+    match res {
+        .Ok(rs) => !rs.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+priv fn read_employers(mut db: bsqlite.Database) -> Vec<ImportedEmployer> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let employers: Vec<ImportedEmployer> = []
+    if !table_exists(mut db, "bptrti_employer") {
+        return employers
+    }
+
+    let has_r26 = table_exists(mut db, "employers_r26_employer")
+    let has_shared = table_exists(mut db, "bpt_shared_employerpcd")
+
+    let sql: str = if has_r26 && has_shared {
+        "SELECT e.id, e.name, e.payeref, e.accountsofficeref, e.sautr, e.cotaxref, COALESCE(NULLIF(r.address1, ''), e.address1), COALESCE(NULLIF(r.address2, ''), e.address2), COALESCE(NULLIF(r.address3, ''), e.address3), COALESCE(NULLIF(r.address4, ''), e.address4), COALESCE(NULLIF(r.postcode, ''), e.postcode), COALESCE(e.taxyear, 2026), COALESCE(r.employernics, e.employernics) FROM bptrti_employer e LEFT JOIN bpt_shared_employerpcd p ON p.bptrti_employer_id = e.id LEFT JOIN employers_r26_employer r ON r.employerpcd_ptr_id = COALESCE(p.id, e.id) ORDER BY e.id"
+    } else if has_r26 {
+        "SELECT e.id, e.name, e.payeref, e.accountsofficeref, e.sautr, e.cotaxref, COALESCE(NULLIF(r.address1, ''), e.address1), COALESCE(NULLIF(r.address2, ''), e.address2), COALESCE(NULLIF(r.address3, ''), e.address3), COALESCE(NULLIF(r.address4, ''), e.address4), COALESCE(NULLIF(r.postcode, ''), e.postcode), COALESCE(e.taxyear, 2026), COALESCE(r.employernics, e.employernics) FROM bptrti_employer e LEFT JOIN employers_r26_employer r ON r.employerpcd_ptr_id = e.id ORDER BY e.id"
+    } else {
+        "SELECT id, name, payeref, accountsofficeref, sautr, cotaxref, address1, address2, address3, address4, postcode, COALESCE(taxyear, 2026), employernics FROM bptrti_employer ORDER BY id"
+    }
+
+    let rs = db.query(sql)?
+    for row in 0..rs.len() {
+        employers.push(ImportedEmployer {
+            id: cell_i64(rs, row, 0),
+            name: cell_str(rs, row, 1),
+            paye_ref: cell_str(rs, row, 2),
+            accounts_office_ref: cell_str(rs, row, 3),
+            sa_utr: cell_str(rs, row, 4),
+            co_tax_ref: cell_str(rs, row, 5),
+            address1: cell_str(rs, row, 6),
+            address2: cell_str(rs, row, 7),
+            address3: cell_str(rs, row, 8),
+            address4: cell_str(rs, row, 9),
+            postcode: cell_str(rs, row, 10),
+            tax_year: cell_i64(rs, row, 11),
+            employer_nics: cell_bool(rs, row, 12),
+        })
+    }
+    employers
+}
+
+@derive(Copy)
+priv struct PayeYtdRow {
+    pay_pence: i64,
+    tax_pence: i64,
+}
+
+priv struct NicYtdRow {
+    ni_letter: str,
+    ni_pay_pence: i64,
+    ee_ni_pence: i64,
+    er_ni_pence: i64,
+}
+
+@derive(Copy)
+priv struct SlYtdRow {
+    sl_pence: i64,
+    pgl_pence: i64,
+    pension_paid_pence: i64,
+    pension_not_paid_pence: i64,
+}
+
+priv fn read_paye_ytd_map(mut db: bsqlite.Database) -> Map<i64, PayeYtdRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = Map.new<i64, PayeYtdRow>()
+    if !table_exists(mut db, "employee_ytd_data_r26_payeytd") {
+        return out
+    }
+    let rs = db.query(
+        "SELECT employee_id, totalpayinthisemployment, totaltaxinthisemployment FROM employee_ytd_data_r26_payeytd ORDER BY id"
+    )?
+    for row in 0..rs.len() {
+        let emp_id = cell_i64(rs, row, 0)
+        out.insert(emp_id, PayeYtdRow {
+            pay_pence: cell_pence(rs, row, 1),
+            tax_pence: cell_pence(rs, row, 2),
+        })
+    }
+    out
+}
+
+priv fn read_nic_ytd_map(mut db: bsqlite.Database) -> Map<i64, NicYtdRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = Map.new<i64, NicYtdRow>()
+    if !table_exists(mut db, "employee_ytd_data_r26_nicytd") {
+        return out
+    }
+    let rs = db.query(
+        "SELECT employee_id, niletter, payfornicsytd, employeescontributionsytd, employerscontributionsytd FROM employee_ytd_data_r26_nicytd ORDER BY id"
+    )?
+    for row in 0..rs.len() {
+        let emp_id = cell_i64(rs, row, 0)
+        let letter = cell_str(rs, row, 1)
+        let pay = cell_pence(rs, row, 2)
+        let ee = cell_pence(rs, row, 3)
+        let er = cell_pence(rs, row, 4)
+        // Accumulate if multiple NI letter rows exist for one employee.
+        match out.get_view(emp_id) {
+            .Some(prev) => {
+                let merged_letter = if !letter.is_empty() { letter } else { prev.ni_letter.clone() }
+                let merged_pay = prev.ni_pay_pence + pay
+                let merged_ee = prev.ee_ni_pence + ee
+                let merged_er = prev.er_ni_pence + er
+                out.insert(emp_id, NicYtdRow {
+                    ni_letter: merged_letter,
+                    ni_pay_pence: merged_pay,
+                    ee_ni_pence: merged_ee,
+                    er_ni_pence: merged_er,
+                })
+            },
+            .None => {
+                out.insert(emp_id, NicYtdRow {
+                    ni_letter: letter,
+                    ni_pay_pence: pay,
+                    ee_ni_pence: ee,
+                    er_ni_pence: er,
+                })
+            },
+        }
+    }
+    out
+}
+
+priv fn read_sl_ytd_map(mut db: bsqlite.Database) -> Map<i64, SlYtdRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = Map.new<i64, SlYtdRow>()
+    if !table_exists(mut db, "employee_ytd_data_r26_slytd") {
+        return out
+    }
+    let rs = db.query(
+        "SELECT employee_id, studentloandeductionytd, postgradloandeductionytd, pensioncontribpaidytd, pensioncontribnotpaidytd FROM employee_ytd_data_r26_slytd ORDER BY id"
+    )?
+    for row in 0..rs.len() {
+        let emp_id = cell_i64(rs, row, 0)
+        out.insert(emp_id, SlYtdRow {
+            sl_pence: cell_pence(rs, row, 1),
+            pgl_pence: cell_pence(rs, row, 2),
+            pension_paid_pence: cell_pence(rs, row, 3),
+            pension_not_paid_pence: cell_pence(rs, row, 4),
+        })
+    }
+    out
+}
+
+priv fn read_employees(mut db: bsqlite.Database) -> Vec<ImportedEmployee> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let employees: Vec<ImportedEmployee> = []
+    if !table_exists(mut db, "bptrti_employee") || !table_exists(mut db, "employees_r26_employeepayrolled") {
+        return employees
+    }
+
+    let paye_map = read_paye_ytd_map(mut db)?
+    let nic_map = read_nic_ytd_map(mut db)?
+    let sl_map = read_sl_ytd_map(mut db)?
+
+    let has_shared = table_exists(mut db, "bpt_shared_employeepayrolledpcd")
+    let sql: str = if has_shared {
+        "SELECT e.id, e.employer_id, COALESCE(p.employee_ptr_id, e.id), COALESCE(r.payrollid, ''), COALESCE(r.title, ''), COALESCE(r.forename, ''), COALESCE(r.surname, ''), COALESCE(p.nino, ''), COALESCE(NULLIF(r.taxcodeinuse, ''), COALESCE(r.taxcode, '')), COALESCE(r.currentwk1mth1, COALESCE(r.wk1mth1, 0)), COALESCE(r.niletter, ''), COALESCE(r.actualdirector, 0), COALESCE(r.nicmethod, ''), COALESCE(r.studentloan, 0), COALESCE(r.studentloanplantype, ''), COALESCE(r.postgradloan, 0), COALESCE(r.paymethod, ''), r.totalpaytodate, r.totaltaxtodate FROM bptrti_employee e LEFT JOIN bpt_shared_employeepayrolledpcd p ON p.bptrti_employee_id = e.id INNER JOIN employees_r26_employeepayrolled r ON r.employeepayrolledpcd_ptr_id = COALESCE(p.employee_ptr_id, e.id) ORDER BY e.id"
+    } else {
+        "SELECT e.id, e.employer_id, e.id, COALESCE(r.payrollid, ''), COALESCE(r.title, ''), COALESCE(r.forename, ''), COALESCE(r.surname, ''), '', COALESCE(NULLIF(r.taxcodeinuse, ''), COALESCE(r.taxcode, '')), COALESCE(r.currentwk1mth1, COALESCE(r.wk1mth1, 0)), COALESCE(r.niletter, ''), COALESCE(r.actualdirector, 0), COALESCE(r.nicmethod, ''), COALESCE(r.studentloan, 0), COALESCE(r.studentloanplantype, ''), COALESCE(r.postgradloan, 0), COALESCE(r.paymethod, ''), r.totalpaytodate, r.totaltaxtodate FROM bptrti_employee e INNER JOIN employees_r26_employeepayrolled r ON r.employeepayrolledpcd_ptr_id = e.id ORDER BY e.id"
+    }
+
+    let rs = db.query(sql)?
+    for row in 0..rs.len() {
+        let emp_id = cell_i64(rs, row, 0)
+        let employer_id = cell_i64(rs, row, 1)
+        let ptr_id = cell_i64(rs, row, 2)
+        let payroll_id = cell_str(rs, row, 3)
+        let title = cell_str(rs, row, 4)
+        let forename = cell_str(rs, row, 5)
+        let surname = cell_str(rs, row, 6)
+        let nino = cell_str(rs, row, 7)
+        let tax_code = cell_str(rs, row, 8)
+        let w1m1 = cell_bool(rs, row, 9)
+        let ni_letter = cell_str(rs, row, 10)
+        let is_director = cell_bool(rs, row, 11)
+        let nic_method = cell_str(rs, row, 12)
+        let sl_flag = cell_bool(rs, row, 13)
+        let sl_plan_raw = cell_str(rs, row, 14)
+        let postgrad_loan = cell_bool(rs, row, 15)
+        let pay_method = cell_str(rs, row, 16)
+        let fallback_pay = cell_pence(rs, row, 17)
+        let fallback_tax = cell_pence(rs, row, 18)
+
+        let ytd_pay = fallback_pay
+        let ytd_tax = fallback_tax
+        if paye_map.get_view(ptr_id) is .Some(py) {
+            ytd_pay = py.pay_pence
+            ytd_tax = py.tax_pence
+        } else if paye_map.get_view(emp_id) is .Some(py) {
+            ytd_pay = py.pay_pence
+            ytd_tax = py.tax_pence
+        }
+
+        let ytd_ni_pay: i64 = 0
+        let ytd_ee_ni: i64 = 0
+        let ytd_er_ni: i64 = 0
+        let final_ni_letter = ni_letter
+        if nic_map.get_view(ptr_id) is .Some(ny) {
+            ytd_ni_pay = ny.ni_pay_pence
+            ytd_ee_ni = ny.ee_ni_pence
+            ytd_er_ni = ny.er_ni_pence
+            if final_ni_letter.is_empty() && !ny.ni_letter.is_empty() {
+                final_ni_letter = ny.ni_letter.clone()
+            }
+        } else if nic_map.get_view(emp_id) is .Some(ny) {
+            ytd_ni_pay = ny.ni_pay_pence
+            ytd_ee_ni = ny.ee_ni_pence
+            ytd_er_ni = ny.er_ni_pence
+            if final_ni_letter.is_empty() && !ny.ni_letter.is_empty() {
+                final_ni_letter = ny.ni_letter.clone()
+            }
+        }
+
+        let ytd_sl: i64 = 0
+        let ytd_pgl: i64 = 0
+        let ytd_pen_paid: i64 = 0
+        let ytd_pen_not_paid: i64 = 0
+        if sl_map.get_view(ptr_id) is .Some(sy) {
+            ytd_sl = sy.sl_pence
+            ytd_pgl = sy.pgl_pence
+            ytd_pen_paid = sy.pension_paid_pence
+            ytd_pen_not_paid = sy.pension_not_paid_pence
+        } else if sl_map.get_view(emp_id) is .Some(sy) {
+            ytd_sl = sy.sl_pence
+            ytd_pgl = sy.pgl_pence
+            ytd_pen_paid = sy.pension_paid_pence
+            ytd_pen_not_paid = sy.pension_not_paid_pence
+        }
+
+        let student_loan_plan = if sl_flag || !sl_plan_raw.is_empty() { sl_plan_raw } else { "" }
+
+        employees.push(ImportedEmployee {
+            id: emp_id,
+            employer_id,
+            payroll_id,
+            title,
+            forename,
+            surname,
+            nino,
+            tax_code,
+            w1m1,
+            ni_letter: final_ni_letter,
+            is_director,
+            nic_method,
+            student_loan_plan,
+            postgrad_loan,
+            pay_method,
+            ytd_pay_pence: ytd_pay,
+            ytd_tax_pence: ytd_tax,
+            ytd_ni_pay_pence: ytd_ni_pay,
+            ytd_ee_ni_pence: ytd_ee_ni,
+            ytd_er_ni_pence: ytd_er_ni,
+            ytd_student_loan_pence: ytd_sl,
+            ytd_postgrad_loan_pence: ytd_pgl,
+            ytd_pension_paid_pence: ytd_pen_paid,
+            ytd_pension_not_paid_pence: ytd_pen_not_paid,
+        })
+    }
+
+    employees
+}
+
+/// Open an HMRC Basic PAYE Tools `sqlite3.db` strictly READ-ONLY (`bsqlite.Database.open`)
+/// and return a clean snapshot of 2026-27 employers, employees, and YTD totals.
+/// Never modifies or writes to the source database.
+pub fn import_hmrc_db(path: str) -> PayrollSnapshot needs { std.sys.Fs } fails { ImportError } {
+    let open_res: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open(path)
+    let db = match open_res {
+        .Ok(d) => d,
+        .Err(e) => fail .OpenFailed { detail: bsqlite.error_text(e) },
+    }
+
+    let emp_res: Result<Vec<ImportedEmployer>, bsqlite.Error> = try read_employers(mut db)
+    let employers = match emp_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail .QueryFailed { detail: bsqlite.error_text(e) }
+        },
+    }
+
+    let staff_res: Result<Vec<ImportedEmployee>, bsqlite.Error> = try read_employees(mut db)
+    bsqlite.Database.close(move db)
+
+    let employees = match staff_res {
+        .Ok(v) => v,
+        .Err(e) => fail .QueryFailed { detail: bsqlite.error_text(e) },
+    }
+
+    PayrollSnapshot {
+        source_path: path.clone(),
+        read_only: true,
+        employers,
+        employees,
+    }
+}
