@@ -1,0 +1,8 @@
+.DS_Store
+.worktrees/
+*.pkg
+*.dmg
+*.zip
+build/
+.blood/
+target/
