@@ -1,0 +1,101 @@
+namespace bpt_launcher
+
+pub fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Basic PAYE Launcher — Native arm64 macOS launcher for HMRC Basic PAYE Tools")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Usage: BasicPAYELauncher [options]")
+    std.sys.Stdio.eprintln("  --app-path <path>   Path to HMRC Basic PAYE Tools.app (or set BPT_APP_PATH)")
+    std.sys.Stdio.eprintln("  -a, --assistive     Open Basic PAYE Tools in your default browser")
+    std.sys.Stdio.eprintln("  --port <n>          Preferred loopback port on 127.0.0.1 (default: 46729)")
+    std.sys.Stdio.eprintln("  --check-only        Run headless end-to-end verification and exit")
+    std.sys.Stdio.eprintln("  -h, --help          Show this help message")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, MacBridge } {
+        let raw_args = std.os.args()
+        let cli = parse_cli_args(raw_args.view_of())
+        if cli.show_help {
+            print_usage()
+            return 0
+        }
+
+        let home = std.sys.home_dir() ?? ""
+        let env_app_path = std.sys.Env.var("BPT_APP_PATH")
+
+        let app_path = match locate_bpt_app(cli.app_path, env_app_path, home) {
+            .Some(p) => p,
+            .None => {
+                let msg = "Could not find HMRC Basic PAYE Tools.app.\n\nSearched:\n• /Applications/Basic PAYE Tools.app\n• ~/Applications/Basic PAYE Tools.app\n\nPlease install HMRC's official Basic PAYE Tools first, then reopen Basic PAYE Launcher."
+                std.sys.Stdio.eprintln("Error: $msg")
+                if !cli.check_only {
+                    let msg_bytes = std.bytes.of_str(msg)
+                    let _ = MacBridge.show_missing_app_alert(msg_bytes.view_of())
+                }
+                return 1
+            },
+        }
+
+        let ini_settings = load_settings(home)
+        let settings = merge_settings(ini_settings, cli)
+        let version = read_bpt_version(app_path)
+
+        let port = match pick_free_port(settings.port) {
+            .Some(p) => p,
+            .None => {
+                std.sys.Stdio.eprintln("Error: no free loopback port available on 127.0.0.1")
+                return 1
+            },
+        }
+
+        let cfg = LaunchConfig {
+            app_path: app_path.clone(),
+            rti_bin: rti_binary_path(app_path),
+            rti_cwd: rti_working_dir(app_path),
+            version: version.clone(),
+            language: settings.language.clone(),
+            mode: settings.mode.clone(),
+            preferred_port: settings.port,
+            check_only: cli.check_only,
+        }
+
+        // Capture full process environment on the main thread (Env is non-shareable)
+        let base_vars = std.sys.Env.vars()
+        let env_entries = build_rti_env(base_vars.view_of(), cfg.language, cfg.mode)
+
+        if cfg.check_only {
+            return run_check_only(cfg, port, env_entries.view_of())
+        }
+
+        let assistive = cfg.mode == "assistive"
+        let ver_bytes = std.bytes.of_str(cfg.version)
+        let path_bytes = std.bytes.of_str(cfg.app_path)
+        MacBridge.gui_prepare(
+            ver_bytes.view_of(),
+            port.to_u16(),
+            assistive,
+            path_bytes.view_of(),
+        )
+
+        let worker_cfg = LaunchConfig {
+            app_path: cfg.app_path.clone(),
+            rti_bin: cfg.rti_bin.clone(),
+            rti_cwd: cfg.rti_cwd.clone(),
+            version: cfg.version.clone(),
+            language: cfg.language.clone(),
+            mode: cfg.mode.clone(),
+            preferred_port: cfg.preferred_port,
+            check_only: false,
+        }
+
+        scope {
+            let worker = fork {
+                run_gui_rti_worker(worker_cfg, port, env_entries.view_of())
+            }
+            MacBridge.gui_run_loop()
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        0
+    }
+}

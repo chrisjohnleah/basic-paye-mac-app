@@ -1,0 +1,540 @@
+namespace bpt_launcher
+
+pub shareable extern service MacBridge {
+    fn find_free_port(preferred: u16, scan_start: u16, scan_end: u16) -> i32 = "bpt_find_free_port"
+    fn http_get(
+        port: u16,
+        path: [u8],
+        mut body: [u8],
+        mut out_len: [u64],
+        timeout_ms: i32,
+    ) -> i32 = "bpt_http_get"
+    fn show_missing_app_alert(msg: [u8]) -> i32 = "bpt_show_missing_app_alert"
+    fn gui_prepare(
+        version: [u8],
+        port: u16,
+        assistive: bool,
+        app_path: [u8],
+    ) = "bpt_gui_prepare"
+    fn gui_run_loop() = "bpt_gui_run_loop"
+    fn gui_set_status(title: [u8], detail: [u8]) = "bpt_gui_set_status"
+    fn gui_mark_ready(url: [u8]) = "bpt_gui_mark_ready"
+    fn gui_show_error(title: [u8], detail: [u8]) = "bpt_gui_show_error"
+    fn gui_quit_requested() -> bool = "bpt_gui_quit_requested"
+    fn gui_wait_for_quit(timeout_ms: u32) -> bool = "bpt_gui_wait_for_quit"
+    fn gui_finish_quit() = "bpt_gui_finish_quit"
+}
+
+pub const SIGINT: i32 = 2
+pub const SIGTERM: i32 = 15
+
+pub struct HttpResult {
+    status: i32
+    body: str
+}
+
+pub fn pick_free_port(preferred: u64) -> Option<u64> needs { MacBridge } {
+    let p = MacBridge.find_free_port(
+        preferred.to_u16(),
+        PORT_SCAN_START.to_u16(),
+        PORT_SCAN_END.to_u16(),
+    )
+    if p < 1024 {
+        .None
+    } else {
+        .Some(p.to_u64())
+    }
+}
+
+pub fn http_get_local(port: u64, path: str, timeout_ms: i32) -> HttpResult needs { MacBridge } {
+    let path_bytes = std.bytes.of_str(path)
+    let buf: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096 {
+        buf.push(0u8)
+    }
+    let out_len: Vec<u64> = [0u64]
+    let status = MacBridge.http_get(
+        port.to_u16(),
+        path_bytes.view_of(),
+        mut buf.items.slice_mut(0, 4096),
+        mut out_len.items.slice_mut(0, 1),
+        timeout_ms,
+    )
+    let n = out_len[0]
+    let body = if n > 0 && n <= 4096 {
+        let slice = buf.slice(0, n)
+        let decoded: Option<str> = try {
+            .Some(std.text.from_utf8(slice)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        decoded ?? ""
+    } else {
+        ""
+    }
+    HttpResult { status, body }
+}
+
+pub fn make_rti_command(
+    rti_bin: str,
+    rti_cwd: str,
+    args: [str],
+    env_entries: [str],
+    timeout_ns: u64,
+) -> std.sys.Command {
+    let cmd = std.sys.command(rti_bin)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, rti_cwd)
+    if timeout_ns > 0 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    let copied_env: Vec<str> = []
+    for e in env_entries {
+        copied_env.push(e.clone())
+    }
+    cmd.env = .Some(move copied_env)
+    cmd
+}
+
+pub fn exit_is_zero(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+pub fn format_exit(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit code $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown exit status",
+    }
+}
+
+/// Runs `rti startdb` and waits for exit code 0 (up to 60s).
+/// When `watch_gui_quit` is true, aborts promptly if the user quits while starting.
+pub fn run_startdb(
+    cfg: LaunchConfig,
+    env_entries: [str],
+    watch_gui_quit: bool,
+) -> Result<(), str> needs { std.sys.Process, MacBridge } {
+    let cmd = make_rti_command(
+        cfg.rti_bin,
+        cfg.rti_cwd,
+        ["startdb"],
+        env_entries,
+        60_000_000_000u64,
+    )
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Failed to launch rti startdb at ${cfg.rti_bin}"),
+    }
+
+    let elapsed_ms: u64 = 0
+    while elapsed_ms < 60000 {
+        if watch_gui_quit && MacBridge.gui_quit_requested() {
+            std.sys.IoChild.abort(move child)
+            return .Err("Cancelled by user")
+        }
+        let done = try {
+            child.wait_within(200_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if done is .Some(st) {
+            let output = try {
+                std.sys.IoChild.close(move child)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    if exit_is_zero(st) {
+                        return .Ok(())
+                    }
+                    return .Err("rti startdb failed (${format_exit(st)})")
+                },
+            }
+            if exit_is_zero(output.status) {
+                return .Ok(())
+            }
+            let detail = output.stderr.trim()
+            if detail.is_empty() {
+                return .Err("rti startdb failed (${format_exit(output.status)})")
+            }
+            return .Err("rti startdb failed (${format_exit(output.status)}): $detail")
+        }
+        elapsed_ms += 200
+    }
+
+    std.sys.IoChild.abort(move child)
+    .Err("rti startdb timed out after 60 seconds")
+}
+
+/// Runs `rti autobackup` (up to 15s) after runserver stops.
+pub fn run_autobackup(
+    cfg: LaunchConfig,
+    env_entries: [str],
+) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = make_rti_command(
+        cfg.rti_bin,
+        cfg.rti_cwd,
+        ["autobackup"],
+        env_entries,
+        15_000_000_000u64,
+    )
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Failed to launch rti autobackup"),
+    }
+
+    let done = try {
+        child.wait_within(15_000_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if done is .Some(st) {
+        let output = try {
+            std.sys.IoChild.close(move child)?
+        } catch {
+            std.sys.IoError { .. } => {
+                if exit_is_zero(st) {
+                    return .Ok(())
+                }
+                return .Err("rti autobackup exited with ${format_exit(st)}")
+            },
+        }
+        if exit_is_zero(output.status) {
+            return .Ok(())
+        }
+        return .Err("rti autobackup failed (${format_exit(output.status)})")
+    }
+
+    std.sys.IoChild.abort(move child)
+    .Err("rti autobackup timed out after 15 seconds")
+}
+
+/// Gracefully stops `rti runserver`: SIGINT (wait up to 5s) -> fallback SIGTERM (wait 2s) -> abort.
+pub fn stop_runserver_gracefully(move child: std.sys.IoChild) -> str needs { std.sys.Process } {
+    let pid = child.pid().to_u64()
+
+    // 1. Send SIGINT (signal 2) so Django runserver catches KeyboardInterrupt -> sys.exit(0)
+    let _ = try {
+        std.sys.Process.kill(pid, SIGINT)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+
+    let waited_int = try {
+        child.wait_within(5_000_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if waited_int is .Some(st) {
+        let _ = try {
+            let _ = std.sys.IoChild.wait(move child)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return "SIGINT (${format_exit(st)})"
+    }
+
+    // 2. Fallback to SIGTERM (signal 15)
+    let _ = try {
+        std.sys.Process.kill(pid, SIGTERM)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+
+    let waited_term = try {
+        child.wait_within(2_000_000_000u64)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if waited_term is .Some(st) {
+        let _ = try {
+            let _ = std.sys.IoChild.wait(move child)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return "SIGTERM (${format_exit(st)})"
+    }
+
+    // 3. Final hard abort to guarantee zero orphan processes
+    std.sys.IoChild.abort(move child)
+    "SIGKILL (abort fallback)"
+}
+
+/// Spawns `rti runserver 127.0.0.1:<port>` in its own process group.
+pub fn spawn_runserver(
+    cfg: LaunchConfig,
+    port: u64,
+    env_entries: [str],
+) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let addr = rti_listen_addr(port)
+    let cmd = make_rti_command(
+        cfg.rti_bin,
+        cfg.rti_cwd,
+        ["runserver", addr.clone()],
+        env_entries,
+        0u64,
+    )
+    // Null stdout/stderr avoids 64KB OS pipe buffer blocking on long-lived Django access logs
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Failed to spawn rti runserver on $addr"),
+    }
+    .Ok(move child)
+}
+
+/// Polls GET http://127.0.0.1:<port>/system/hasOutstandingSubmissions every 150ms up to 45s.
+pub fn wait_until_ready(
+    mut child: std.sys.IoChild,
+    port: u64,
+    watch_gui_quit: bool,
+) -> Result<str, str> needs { std.sys.Clock, MacBridge } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 45000 {
+        if watch_gui_quit && MacBridge.gui_quit_requested() {
+            return .Err("Cancelled by user")
+        }
+        let exited = try {
+            child.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if exited is .Some(st) {
+            return .Err("rti runserver exited unexpectedly before becoming ready (${format_exit(st)})")
+        }
+
+        let resp = http_get_local(port, healthcheck_path(), 1000)
+        if resp.status == 200 {
+            return .Ok(resp.body.trim())
+        }
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+    .Err("Timed out after 45s waiting for HMRC server on 127.0.0.1:$port")
+}
+
+/// Headless --check-only end-to-end smoke verification.
+pub fn run_check_only(cfg: LaunchConfig, port: u64, env_entries: [str]) -> u8 needs {
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    MacBridge,
+} {
+    std.sys.Stdio.eprintln("[check] HMRC app: ${cfg.app_path} (version ${cfg.version})")
+    std.sys.Stdio.eprintln("[check] Settings: language=${cfg.language}, mode=${cfg.mode}, port=$port")
+
+    // Step 1: startdb
+    std.sys.Stdio.eprintln("[check] Step 1/5: running rti startdb...")
+    let t_db = std.time.Timer.start()
+    match run_startdb(cfg, env_entries, false) {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("[check]   OK startdb (${t_db.elapsed_ms()} ms)")
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[check]   FAIL startdb: $msg")
+            return 1
+        },
+    }
+
+    // Step 2: spawn runserver
+    std.sys.Stdio.eprintln("[check] Step 2/5: spawning rti runserver 127.0.0.1:$port...")
+    let child = match spawn_runserver(cfg, port, env_entries) {
+        .Ok(c) => move c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[check]   FAIL spawn runserver: $msg")
+            return 1
+        },
+    }
+    std.sys.Stdio.eprintln("[check]   spawned pid=${child.pid()}")
+
+    // Step 3: healthcheck
+    std.sys.Stdio.eprintln("[check] Step 3/5: polling GET http://127.0.0.1:$port/system/hasOutstandingSubmissions...")
+    let t_ready = std.time.Timer.start()
+    let ready_res = wait_until_ready(mut child, port, false)
+    match ready_res {
+        .Ok(body) => {
+            std.sys.Stdio.eprintln("[check]   OK HTTP 200 body='$body' (${t_ready.elapsed_ms()} ms)")
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[check]   FAIL healthcheck: $msg")
+            let _ = stop_runserver_gracefully(move child)
+            return 1
+        },
+    }
+
+    // Step 4: verify /bptrti/datareview/ (and follow 302 to /pages/home/)
+    std.sys.Stdio.eprintln("[check] Step 4/5: checking GET http://127.0.0.1:$port/bptrti/datareview/...")
+    let dr = http_get_local(port, datareview_path(), 5000)
+    if dr.status != 200 && dr.status != 302 {
+        std.sys.Stdio.eprintln("[check]   FAIL /bptrti/datareview/ returned HTTP ${dr.status}")
+        let _ = stop_runserver_gracefully(move child)
+        return 1
+    }
+    std.sys.Stdio.eprintln("[check]   OK /bptrti/datareview/ -> HTTP ${dr.status}")
+    if dr.status == 302 {
+        let hp = http_get_local(port, home_page_path(), 5000)
+        if hp.status != 200 {
+            std.sys.Stdio.eprintln("[check]   FAIL /pages/home/ returned HTTP ${hp.status}")
+            let _ = stop_runserver_gracefully(move child)
+            return 1
+        }
+        std.sys.Stdio.eprintln("[check]   OK /pages/home/ -> HTTP 200 (${hp.body.len()} bytes preview)")
+    }
+
+    // Step 5: graceful SIGINT shutdown + autobackup
+    std.sys.Stdio.eprintln("[check] Step 5/5: graceful SIGINT shutdown + rti autobackup...")
+    let t_stop = std.time.Timer.start()
+    let stop_info = stop_runserver_gracefully(move child)
+    std.sys.Stdio.eprintln("[check]   OK runserver stopped via $stop_info (${t_stop.elapsed_ms()} ms)")
+
+    let t_bak = std.time.Timer.start()
+    match run_autobackup(cfg, env_entries) {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("[check]   OK rti autobackup (${t_bak.elapsed_ms()} ms)")
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[check]   FAIL autobackup: $msg")
+            return 1
+        },
+    }
+
+    std.sys.Stdio.eprintln("[check] ALL CHECKS PASSED")
+    0
+}
+
+pub fn gui_set_status_str(title: str, detail: str) needs { MacBridge } {
+    let tb = std.bytes.of_str(title)
+    let db = std.bytes.of_str(detail)
+    MacBridge.gui_set_status(tb.view_of(), db.view_of())
+}
+
+pub fn gui_show_error_str(title: str, detail: str) needs { MacBridge } {
+    let tb = std.bytes.of_str(title)
+    let db = std.bytes.of_str(detail)
+    MacBridge.gui_show_error(tb.view_of(), db.view_of())
+}
+
+/// Background worker for GUI mode: runs startdb -> runserver -> poll -> wait for quit -> SIGINT -> autobackup.
+pub fn run_gui_rti_worker(cfg: LaunchConfig, port: u64, env_entries: [str]) needs {
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    MacBridge,
+} {
+    // 1. startdb
+    gui_set_status_str("Starting database…", "Preparing HMRC Basic PAYE Tools database")
+    match run_startdb(cfg, env_entries, true) {
+        .Ok(_) => {},
+        .Err(msg) => {
+            if MacBridge.gui_quit_requested() {
+                MacBridge.gui_finish_quit()
+                return
+            }
+            std.sys.Stdio.eprintln("startdb error: $msg")
+            gui_show_error_str("Failed to start HMRC database", msg)
+            while !MacBridge.gui_wait_for_quit(500) {}
+            MacBridge.gui_finish_quit()
+            return
+        },
+    }
+
+    if MacBridge.gui_quit_requested() {
+        MacBridge.gui_finish_quit()
+        return
+    }
+
+    // 2. runserver
+    gui_set_status_str(
+        "Starting Basic PAYE Tools server…",
+        "Starting HMRC local engine on 127.0.0.1:$port",
+    )
+    let child = match spawn_runserver(cfg, port, env_entries) {
+        .Ok(c) => move c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("runserver spawn error: $msg")
+            gui_show_error_str("Failed to start HMRC server", msg)
+            while !MacBridge.gui_wait_for_quit(500) {}
+            MacBridge.gui_finish_quit()
+            return
+        },
+    }
+
+    // 3. Poll /system/hasOutstandingSubmissions until HTTP 200
+    let ready_res = wait_until_ready(mut child, port, true)
+    match ready_res {
+        .Ok(_) => {},
+        .Err(msg) => {
+            let _ = stop_runserver_gracefully(move child)
+            if MacBridge.gui_quit_requested() {
+                MacBridge.gui_finish_quit()
+                return
+            }
+            std.sys.Stdio.eprintln("readiness error: $msg")
+            gui_show_error_str("HMRC server did not respond", msg)
+            while !MacBridge.gui_wait_for_quit(500) {}
+            MacBridge.gui_finish_quit()
+            return
+        },
+    }
+
+    // 4. Signal UI ready -> loads WKWebView (or opens browser in assistive mode)
+    let url = datareview_url(port)
+    let url_bytes = std.bytes.of_str(url)
+    MacBridge.gui_mark_ready(url_bytes.view_of())
+
+    // 5. Wait for user quit while monitoring for unexpected child crash
+    let crashed = false
+    while !MacBridge.gui_wait_for_quit(500) {
+        if !crashed {
+            let exited = try {
+                child.try_wait()?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if exited is .Some(st) {
+                crashed = true
+                gui_show_error_str(
+                    "HMRC backend process stopped unexpectedly",
+                    "The local rti server exited (${format_exit(st)}). Quit and reopen Basic PAYE Launcher to restart.",
+                )
+            }
+        }
+    }
+
+    // 6. Graceful shutdown (SIGINT -> wait 5s -> SIGTERM fallback) + rti autobackup
+    gui_set_status_str("Backing up payroll data…", "Stopping HMRC server and creating automatic backup")
+    let _ = stop_runserver_gracefully(move child)
+    let _ = run_autobackup(cfg, env_entries)
+
+    MacBridge.gui_finish_quit()
+}

@@ -4,5 +4,6 @@
 *.dmg
 *.zip
 build/
+dist/
 .blood/
 target/

@@ -1,0 +1,209 @@
+namespace bpt_launcher
+
+test "parse_settings_ini defaults on empty input" {
+    let s = parse_settings_ini("")
+    assert s.language == "en"
+    assert s.mode == "standard"
+    assert s.port == 46729
+}
+
+test "parse_settings_ini reads General section values" {
+    let ini = """
+# HMRC Basic PAYE Tools settings
+[General]
+port = 46742
+language = cy
+mode = assistive
+
+[MainWindow]
+port = 9999
+mode = standard
+"""
+    let s = parse_settings_ini(ini)
+    assert s.port == 46742
+    assert s.language == "cy"
+    assert s.mode == "assistive"
+}
+
+test "parse_settings_ini handles quotes, whitespace, case and comments" {
+    let ini = """
+; comment line
+[GENERAL]
+  Language = "CY"
+  Mode = 'Assistive'
+  Port = 46750
+"""
+    let s = parse_settings_ini(ini)
+    assert s.language == "cy"
+    assert s.mode == "assistive"
+    assert s.port == 46750
+}
+
+test "parse_settings_ini rejects invalid values and keeps defaults" {
+    let ini = """
+[General]
+language = fr
+mode = turbo
+port = 80
+"""
+    let s = parse_settings_ini(ini)
+    assert s.language == "en"
+    assert s.mode == "standard"
+    assert s.port == 46729
+}
+
+test "parse_settings_ini rejects non-numeric or overflow port" {
+    let ini = """
+[General]
+port = notaport
+"""
+    let s = parse_settings_ini(ini)
+    assert s.port == 46729
+
+    let ini2 = """
+[General]
+port = 99999
+"""
+    let s2 = parse_settings_ini(ini2)
+    assert s2.port == 46729
+}
+
+test "parse_cli_args supports all flags and forms" {
+    let cli = parse_cli_args([
+        "--app-path",
+        "/tmp/Basic PAYE Tools.app",
+        "-a",
+        "--port",
+        "46788",
+        "--check-only",
+    ])
+    assert cli.app_path == .Some("/tmp/Basic PAYE Tools.app")
+    assert cli.assistive
+    assert cli.port == .Some(46788)
+    assert cli.check_only
+    assert !cli.show_help
+}
+
+test "parse_cli_args supports equals syntax" {
+    let cli = parse_cli_args([
+        "--app-path=/opt/HMRC/Basic PAYE Tools.app",
+        "--port=46735",
+        "--assistive",
+    ])
+    assert cli.app_path == .Some("/opt/HMRC/Basic PAYE Tools.app")
+    assert cli.port == .Some(46735)
+    assert cli.assistive
+}
+
+test "merge_settings lets CLI override INI" {
+    let ini = BptSettings { language: "cy", mode: "standard", port: 46729 }
+    let cli = CliArgs { assistive: true, port: .Some(46777) }
+    let merged = merge_settings(ini, cli)
+    assert merged.language == "cy"
+    assert merged.mode == "assistive"
+    assert merged.port == 46777
+}
+
+test "extract_bpt_version reads HMRC Info.plist XML" {
+    let plist = """
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>uk.gov.hmrc.bptrti</string>
+    <key>CFBundleVersion</key>
+    <string>26.1.26134.173934</string>
+    <key>CFBundleShortVersionString</key>
+    <string>26.1</string>
+</dict>
+</plist>
+"""
+    assert extract_bpt_version(plist) == "26.1"
+}
+
+test "extract_bpt_version falls back to CFBundleVersion or Unknown" {
+    let plist = """
+<dict>
+    <key>CFBundleVersion</key>
+    <string>26.2.100</string>
+</dict>
+"""
+    assert extract_bpt_version(plist) == "26.2.100"
+    assert extract_bpt_version("<dict></dict>") == "Unknown"
+}
+
+test "paths and loopback URLs always target 127.0.0.1" {
+    let app = "/Applications/Basic PAYE Tools.app"
+    assert rti_binary_path(app) == "/Applications/Basic PAYE Tools.app/Contents/Helpers/rti.app/Contents/MacOS/rti"
+    assert rti_working_dir(app) == "/Applications/Basic PAYE Tools.app/Contents"
+    assert datareview_url(46729) == "http://127.0.0.1:46729/bptrti/datareview/"
+    assert rti_listen_addr(46729) == "127.0.0.1:46729"
+    assert !datareview_url(46729).contains("localhost")
+}
+
+test "candidate_app_paths preserves priority order" {
+    let cands = candidate_app_paths(
+        .Some("/custom/cli/Basic PAYE Tools.app"),
+        .Some("/custom/env/Basic PAYE Tools.app"),
+        "/Users/alice",
+    )
+    assert cands.len() == 4
+    assert cands[0] == "/custom/cli/Basic PAYE Tools.app"
+    assert cands[1] == "/custom/env/Basic PAYE Tools.app"
+    assert cands[2] == "/Applications/Basic PAYE Tools.app"
+    assert cands[3] == "/Users/alice/Applications/Basic PAYE Tools.app"
+}
+
+test "build_rti_env overrides HMRC env vars while preserving HOME" {
+    let env = build_rti_env(
+        [("HOME", "/tmp/test"), ("BPT_MODE", "old"), ("PATH", "/usr/bin")],
+        "cy",
+        "assistive",
+    )
+    assert env.contains("HOME=/tmp/test")
+    assert env.contains("PATH=/usr/bin")
+    assert env.contains("PYTHONUNBUFFERED=1")
+    assert env.contains("BPT_LANGUAGE=cy")
+    assert env.contains("BPT_MODE=assistive")
+    assert !env.contains("BPT_MODE=old")
+}
+
+test "load_settings reads INI file without modifying HMRC directory" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/fakehome"
+        // Missing file returns defaults and does not create HMRC directory
+        let missing = load_settings(home)
+        assert missing == BptSettings {}
+        assert !(std.sys.Fs.exists("/tmp/fakehome/HMRC") ?? true)
+
+        // Existing INI file is read cleanly
+        let dir = "/tmp/fakehome/HMRC/payetools-rti"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(
+            "$dir/bptshell-settings.ini",
+            "[General]\nlanguage=cy\nmode=assistive\nport=46755\n",
+        )?
+        let loaded = load_settings(home)
+        assert loaded.language == "cy"
+        assert loaded.mode == "assistive"
+        assert loaded.port == 46755
+    }
+}
+
+test "locate_bpt_app and read_bpt_version work via MemFs" {
+    provide { std.sys.MemFs } {
+        let app = "/Applications/Basic PAYE Tools.app"
+        assert locate_bpt_app(.None, .None, "/Users/test") == .None
+
+        std.sys.Fs.make_dir_all("$app/Contents/Helpers/rti.app/Contents/MacOS")?
+        std.sys.write_text("$app/Contents/Helpers/rti.app/Contents/MacOS/rti", "bin")?
+        std.sys.write_text(
+            "$app/Contents/Info.plist",
+            "<dict><key>CFBundleShortVersionString</key><string>26.1</string></dict>",
+        )?
+
+        assert locate_bpt_app(.None, .None, "/Users/test") == .Some(app.clone())
+        assert read_bpt_version(app) == "26.1"
+    }
+}
+

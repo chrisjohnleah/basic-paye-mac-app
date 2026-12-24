@@ -1,0 +1,24 @@
+Package {
+    name: "bpt_launcher"
+    entry: "bpt_launcher.main"
+    ffi: Ffi {
+        symbols: [
+            "bpt_find_free_port",
+            "bpt_http_get",
+            "bpt_show_missing_app_alert",
+            "bpt_gui_prepare",
+            "bpt_gui_run_loop",
+            "bpt_gui_set_status",
+            "bpt_gui_mark_ready",
+            "bpt_gui_show_error",
+            "bpt_gui_quit_requested",
+            "bpt_gui_wait_for_quit",
+            "bpt_gui_finish_quit",
+        ]
+        macos: Link {
+            c_sources: ["mac/webview_mac.m"]
+            c_flags: ["-fobjc-arc", "-O2"]
+            frameworks: ["AppKit", "WebKit", "Foundation"]
+        }
+    }
+}

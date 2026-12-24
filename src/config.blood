@@ -1,0 +1,350 @@
+namespace bpt_launcher
+
+pub const DEFAULT_PORT: u64 = 46729
+pub const PORT_SCAN_START: u64 = 46730
+pub const PORT_SCAN_END: u64 = 46799
+
+@derive(Eq)
+pub struct CliArgs {
+    app_path: Option<str> = .None
+    assistive: bool = false
+    port: Option<u64> = .None
+    check_only: bool = false
+    show_help: bool = false
+}
+
+@derive(Eq)
+pub struct BptSettings {
+    language: str = "en"
+    mode: str = "standard"
+    port: u64 = DEFAULT_PORT
+}
+
+@derive(Eq)
+pub struct LaunchConfig {
+    app_path: str
+    rti_bin: str
+    rti_cwd: str
+    version: str
+    language: str
+    mode: str
+    preferred_port: u64
+    check_only: bool
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return t[1..t.len() - 1].clone().trim()
+        }
+    }
+    t
+}
+
+pub fn is_valid_port(p: u64) -> bool {
+    p >= 1024 && p <= 65535
+}
+
+pub fn parse_cli_args(args: [str]) -> CliArgs {
+    let res = CliArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--assistive" || a == "-a" {
+            res.assistive = true
+            i += 1
+        } else if a == "--check-only" {
+            res.check_only = true
+            i += 1
+        } else if a == "--help" || a == "-h" {
+            res.show_help = true
+            i += 1
+        } else if a == "--app-path" {
+            if i + 1 < args.len() {
+                res.app_path = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if a.starts_with("--app-path=") {
+            res.app_path = .Some(a[11..a.len()].clone())
+            i += 1
+        } else if a == "--port" {
+            if i + 1 < args.len() {
+                let parsed = try {
+                    std.num.parse_u64(args[i + 1].trim())?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0u64,
+                }
+                if is_valid_port(parsed) {
+                    res.port = .Some(parsed)
+                }
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if a.starts_with("--port=") {
+            let val = a[7..a.len()].clone()
+            let parsed = try {
+                std.num.parse_u64(val.trim())?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64,
+            }
+            if is_valid_port(parsed) {
+                res.port = .Some(parsed)
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    res
+}
+
+/// Read-only parser for ~/HMRC/payetools-rti/bptshell-settings.ini.
+/// Reads [General] (or top-level before any section) keys: language, mode, port.
+pub fn parse_settings_ini(text: str) -> BptSettings {
+    let settings = BptSettings {}
+    let in_general = true
+    let lines = text.lines()
+
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") {
+            continue
+        }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            let sec = ascii_lower(trimmed[1..trimmed.len() - 1].clone().trim())
+            in_general = sec == "general"
+            continue
+        }
+        if !in_general {
+            continue
+        }
+        let eq_pos = try {
+            trimmed.find("=")?
+        } catch {
+            NotFound { .. } => trimmed.len(),
+        }
+        if eq_pos >= trimmed.len() {
+            continue
+        }
+        let key = ascii_lower(trimmed[0..eq_pos].clone().trim())
+        let raw_val = strip_quotes(trimmed[eq_pos + 1..trimmed.len()].clone())
+        let val = ascii_lower(raw_val)
+
+        if key == "language" {
+            if val == "en" || val == "cy" {
+                settings.language = val
+            }
+        } else if key == "mode" {
+            if val == "standard" || val == "assistive" {
+                settings.mode = val
+            }
+        } else if key == "port" {
+            let parsed = try {
+                std.num.parse_u64(val)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64,
+            }
+            if is_valid_port(parsed) {
+                settings.port = parsed
+            }
+        }
+    }
+
+    settings
+}
+
+pub fn settings_ini_path(home: str) -> str {
+    std.path.join(std.path.join(std.path.join(home, "HMRC"), "payetools-rti"), "bptshell-settings.ini")
+}
+
+/// Read-only load of ~/HMRC/payetools-rti/bptshell-settings.ini. Never creates or modifies anything.
+pub fn load_settings(home: str) -> BptSettings needs { std.sys.Fs } {
+    if home.is_empty() {
+        return BptSettings {}
+    }
+    let path = settings_ini_path(home)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return BptSettings {}
+    }
+    try {
+        parse_settings_ini(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => BptSettings {},
+    }
+}
+
+pub fn merge_settings(ini: BptSettings, cli: CliArgs) -> BptSettings {
+    let mode = if cli.assistive {
+        "assistive"
+    } else {
+        ini.mode.clone()
+    }
+    let port = match cli.port {
+        .Some(p) => p,
+        .None => ini.port,
+    }
+    BptSettings {
+        language: ini.language.clone(),
+        mode,
+        port,
+    }
+}
+
+pub fn rti_binary_path(app_path: str) -> str {
+    std.path.join(
+        std.path.join(
+            std.path.join(
+                std.path.join(
+                    std.path.join(app_path, "Contents"),
+                    "Helpers",
+                ),
+                "rti.app",
+            ),
+            "Contents",
+        ),
+        "MacOS/rti",
+    )
+}
+
+pub fn rti_working_dir(app_path: str) -> str {
+    std.path.join(app_path, "Contents")
+}
+
+pub fn info_plist_path(app_path: str) -> str {
+    std.path.join(std.path.join(app_path, "Contents"), "Info.plist")
+}
+
+pub fn extract_plist_string(plist_xml: str, key: str) -> Option<str> {
+    let key_tag = "<key>$key</key>"
+    let key_pos = try {
+        plist_xml.find(key_tag)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let after_key = key_pos + key_tag.len()
+    let open_pos = try {
+        plist_xml.find_from("<string>", after_key)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let val_start = open_pos + 8
+    let close_pos = try {
+        plist_xml.find_from("</string>", val_start)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let val = plist_xml[val_start..close_pos].clone().trim()
+    if val.is_empty() {
+        .None
+    } else {
+        .Some(val)
+    }
+}
+
+pub fn extract_bpt_version(plist_xml: str) -> str {
+    if extract_plist_string(plist_xml, "CFBundleShortVersionString") is .Some(v) {
+        return v
+    }
+    if extract_plist_string(plist_xml, "CFBundleVersion") is .Some(v) {
+        return v
+    }
+    "Unknown"
+}
+
+pub fn read_bpt_version(app_path: str) -> str needs { std.sys.Fs } {
+    let path = info_plist_path(app_path)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return "Unknown"
+    }
+    try {
+        extract_bpt_version(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "Unknown",
+    }
+}
+
+pub fn candidate_app_paths(cli_path: Option<str>, env_path: Option<str>, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if cli_path is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    if env_path is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out.push("/Applications/Basic PAYE Tools.app")
+    if !home.is_empty() {
+        out.push(std.path.join(std.path.join(home, "Applications"), "Basic PAYE Tools.app"))
+    }
+    out
+}
+
+pub fn locate_bpt_app(cli_path: Option<str>, env_path: Option<str>, home: str) -> Option<str> needs { std.sys.Fs } {
+    let candidates = candidate_app_paths(cli_path, env_path, home)
+    for cand in candidates {
+        let rti = rti_binary_path(cand)
+        if std.sys.Fs.exists(rti) ?? false {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+pub fn datareview_url(port: u64) -> str {
+    "http://127.0.0.1:$port/bptrti/datareview/"
+}
+
+pub fn healthcheck_path() -> str {
+    "/system/hasOutstandingSubmissions"
+}
+
+pub fn datareview_path() -> str {
+    "/bptrti/datareview/"
+}
+
+pub fn home_page_path() -> str {
+    "/pages/home/"
+}
+
+pub fn rti_listen_addr(port: u64) -> str {
+    "127.0.0.1:$port"
+}
+
+pub fn build_rti_env(base_vars: [(str, str)], language: str, mode: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in base_vars {
+        let k = pair.0
+        if k == "PYTHONUNBUFFERED" || k == "BPT_LANGUAGE" || k == "BPT_MODE" {
+            continue
+        }
+        out.push("$k=${pair.1}")
+    }
+    out.push("PYTHONUNBUFFERED=1")
+    out.push("BPT_LANGUAGE=$language")
+    out.push("BPT_MODE=$mode")
+    out
+}
