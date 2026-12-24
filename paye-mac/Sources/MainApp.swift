@@ -27,6 +27,7 @@ struct BasicPAYENativeApp: App {
             RootContentView(state: state)
                 .frame(minWidth: 960, minHeight: 640)
         }
+        .windowToolbarStyle(.unified)
         .defaultSize(width: 1180, height: 780)
         .commands {
             CommandGroup(replacing: .printItem) {
@@ -57,6 +58,13 @@ struct BasicPAYENativeApp: App {
                     }
                     .keyboardShortcut(section.shortcutDigit, modifiers: .command)
                 }
+
+                Divider()
+
+                Button(state.showInspector ? "Hide Inspector" : "Show Inspector") {
+                    state.showInspector.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.option, .command])
 
                 Divider()
 

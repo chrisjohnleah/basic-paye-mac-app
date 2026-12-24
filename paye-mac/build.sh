@@ -69,13 +69,67 @@ swiftc \
     "$SOURCES_DIR/MainApp.swift" \
     -o "$WORK_DIR/$BIN_NAME"
 
-echo "==> Generating Swiss-minimalist AppIcon.icns..."
+echo "==> Generating Apple-exact squircle AppIcon.icns..."
 swift -module-cache-path "$MODULE_CACHE" - "$WORK_DIR/AppIcon.icns" <<'SWIFT'
 import AppKit
 import CoreGraphics
 import Foundation
 
 let outPath = CommandLine.arguments[1]
+
+func makeSquirclePath(in rect: CGRect) -> CGPath {
+    // Apple macOS continuous-curvature squircle (straight mid-edges + G2-smooth corners, r ≈ 22.5% of side)
+    let w = rect.width
+    let h = rect.height
+    let x0 = rect.minX
+    let y0 = rect.minY
+    let x1 = rect.maxX
+    let y1 = rect.maxY
+
+    // Continuous corner parameters matching macOS icon template (824x824, r = 185.4)
+    let c = min(w, h) * 0.285
+    let k1 = c * 0.44
+    let k2 = c * 0.14
+
+    let p = CGMutablePath()
+    // Start top-left after corner, go clockwise
+    p.move(to: CGPoint(x: x0 + c, y: y1))
+    // Top edge
+    p.addLine(to: CGPoint(x: x1 - c, y: y1))
+    // Top-right continuous corner
+    p.addCurve(
+        to: CGPoint(x: x1, y: y1 - c),
+        control1: CGPoint(x: x1 - k1, y: y1),
+        control2: CGPoint(x: x1, y: y1 - k1)
+    )
+    // Right edge
+    p.addLine(to: CGPoint(x: x1, y: y0 + c))
+    // Bottom-right continuous corner
+    p.addCurve(
+        to: CGPoint(x: x1 - c, y: y0),
+        control1: CGPoint(x: x1, y: y0 + k1),
+        control2: CGPoint(x: x1 - k1, y: y0)
+    )
+    // Bottom edge
+    p.addLine(to: CGPoint(x: x0 + c, y: y0))
+    // Bottom-left continuous corner
+    p.addCurve(
+        to: CGPoint(x: x0, y: y0 + c),
+        control1: CGPoint(x: x0 + k1, y: y0),
+        control2: CGPoint(x: x0, y: y0 + k1)
+    )
+    // Left edge
+    p.addLine(to: CGPoint(x: x0, y: y1 - c))
+    // Top-left continuous corner
+    p.addCurve(
+        to: CGPoint(x: x0 + c, y: y1),
+        control1: CGPoint(x: x0, y: y1 - k1),
+        control2: CGPoint(x: x0 + k1, y: y1)
+    )
+    _ = k2
+    p.closeSubpath()
+    return p
+}
 
 func renderIconPng(size: Int) -> Data {
     let rep = NSBitmapImageRep(
@@ -102,79 +156,121 @@ func renderIconPng(size: Int) -> Data {
     let canvas = CGRect(x: 0, y: 0, width: 1024, height: 1024)
     cg.clear(canvas)
 
-    let inset: CGFloat = 86
+    // Apple macOS 1024x1024 grid: 824x824 continuous-curvature squircle (inset: 100)
+    let inset: CGFloat = 100
     let cardRect = canvas.insetBy(dx: inset, dy: inset)
-    let radius: CGFloat = 196
-    let cardPath = CGPath(roundedRect: cardRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    let cardPath = makeSquirclePath(in: cardRect)
 
-    // Subtle outer shadow
+    // Grounded macOS icon shadow
     cg.saveGState()
-    cg.setShadow(offset: CGSize(width: 0, height: -18), blur: 34, color: NSColor(calibratedWhite: 0.0, alpha: 0.30).cgColor)
+    cg.setShadow(
+        offset: CGSize(width: 0, height: -14),
+        blur: 28,
+        color: NSColor(calibratedWhite: 0.0, alpha: 0.28).cgColor
+    )
     cg.addPath(cardPath)
     cg.setFillColor(NSColor(srgbRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0).cgColor)
     cg.fillPath()
     cg.restoreGState()
 
-    // Trust Navy -> Royal Blue vertical gradient
+    // Interior clipped to squircle
     cg.saveGState()
     cg.addPath(cardPath)
     cg.clip()
 
     let cs = CGColorSpaceCreateDeviceRGB()
-    let colors = [
-        NSColor(srgbRed: 0.12, green: 0.23, blue: 0.54, alpha: 1.0).cgColor,
-        NSColor(srgbRed: 0.08, green: 0.15, blue: 0.34, alpha: 1.0).cgColor,
-        NSColor(srgbRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0).cgColor,
+
+    // Deep British Slate -> Trust Navy vertical gradient
+    let bgColors = [
+        NSColor(srgbRed: 0.125, green: 0.215, blue: 0.425, alpha: 1.0).cgColor,
+        NSColor(srgbRed: 0.078, green: 0.141, blue: 0.278, alpha: 1.0).cgColor,
+        NSColor(srgbRed: 0.047, green: 0.078, blue: 0.149, alpha: 1.0).cgColor,
     ] as CFArray
-    let grad = CGGradient(colorsSpace: cs, colors: colors, locations: [0.0, 0.55, 1.0])!
+    let bgGrad = CGGradient(colorsSpace: cs, colors: bgColors, locations: [0.0, 0.55, 1.0])!
     cg.drawLinearGradient(
-        grad,
+        bgGrad,
         start: CGPoint(x: 512, y: cardRect.maxY),
         end: CGPoint(x: 512, y: cardRect.minY),
         options: []
     )
 
-    // Subtle Swiss top highlight
-    let sheenRect = CGRect(x: cardRect.minX - 60, y: cardRect.midY + 110, width: cardRect.width + 120, height: cardRect.height * 0.62)
-    cg.setFillColor(NSColor(calibratedWhite: 1.0, alpha: 0.07).cgColor)
-    cg.fillEllipse(in: sheenRect)
+    // Three subtle recessed ledger hairlines across the background
+    let ledgerYPositions: [CGFloat] = [322, 482, 642]
+    for y in ledgerYPositions {
+        cg.setFillColor(NSColor(calibratedWhite: 1.0, alpha: 0.075).cgColor)
+        cg.fill(CGRect(x: cardRect.minX + 104, y: y, width: cardRect.width - 208, height: 3.5))
+        cg.setFillColor(NSColor(calibratedWhite: 0.0, alpha: 0.18).cgColor)
+        cg.fill(CGRect(x: cardRect.minX + 104, y: y - 3.5, width: cardRect.width - 208, height: 2.5))
+    }
 
-    // Crisp inner hairline border
-    cg.addPath(cardPath)
-    cg.setStrokeColor(NSColor(calibratedWhite: 1.0, alpha: 0.20).cgColor)
-    cg.setLineWidth(8)
-    cg.strokePath()
+    // Thin refined-brass top rule
+    let brassRect = CGRect(x: cardRect.minX + 168, y: cardRect.maxY - 122, width: cardRect.width - 336, height: 10)
+    let brassPath = CGPath(roundedRect: brassRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+    cg.saveGState()
+    cg.addPath(brassPath)
+    cg.clip()
+    let brassColors = [
+        NSColor(srgbRed: 0.91, green: 0.77, blue: 0.41, alpha: 0.96).cgColor,
+        NSColor(srgbRed: 0.77, green: 0.60, blue: 0.23, alpha: 0.96).cgColor,
+    ] as CFArray
+    let brassGrad = CGGradient(colorsSpace: cs, colors: brassColors, locations: [0.0, 1.0])!
+    cg.drawLinearGradient(
+        brassGrad,
+        start: CGPoint(x: brassRect.minX, y: brassRect.maxY),
+        end: CGPoint(x: brassRect.maxX, y: brassRect.minY),
+        options: []
+    )
     cg.restoreGState()
 
-    // Refined Gold horizontal accent bar
-    let barRect = CGRect(x: 342, y: 696, width: 340, height: 14)
-    let barPath = CGPath(roundedRect: barRect, cornerWidth: 7, cornerHeight: 7, transform: nil)
-    cg.addPath(barPath)
-    cg.setFillColor(NSColor(srgbRed: 0.92, green: 0.72, blue: 0.22, alpha: 0.95).cgColor)
-    cg.fillPath()
-
-    // Crisp "PAYE" + "2026–27" typography
-    let style = NSMutableParagraphStyle()
-    style.alignment = .center
-
-    let titleAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 244, weight: .bold),
-        .foregroundColor: NSColor.white,
-        .paragraphStyle: style,
-        .kern: -4.0,
+    // Timeless vector British £ monogram (optically centered via CoreText glyph bounds)
+    let para = NSMutableParagraphStyle()
+    para.alignment = .center
+    let poundFont = NSFont.systemFont(ofSize: 472, weight: .medium)
+    let poundAttrs: [NSAttributedString.Key: Any] = [
+        .font: poundFont,
+        .foregroundColor: NSColor(calibratedWhite: 0.985, alpha: 1.0),
+        .paragraphStyle: para,
     ]
-    NSAttributedString(string: "PAYE", attributes: titleAttrs)
-        .draw(in: CGRect(x: 90, y: 378, width: 844, height: 290))
+    let poundStr = NSAttributedString(string: "£", attributes: poundAttrs)
+    let glyphSize = poundStr.size()
+    let glyphRect = CGRect(
+        x: (1024 - glyphSize.width) * 0.5,
+        y: (1024 - glyphSize.height) * 0.5 + 10,
+        width: glyphSize.width,
+        height: glyphSize.height
+    )
 
-    let subAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.monospacedSystemFont(ofSize: 66, weight: .semibold),
-        .foregroundColor: NSColor(srgbRed: 0.75, green: 0.86, blue: 0.98, alpha: 0.92),
-        .paragraphStyle: style,
-        .kern: 8.0,
-    ]
-    NSAttributedString(string: "2026–27", attributes: subAttrs)
-        .draw(in: CGRect(x: 90, y: 248, width: 844, height: 96))
+    cg.saveGState()
+    cg.setShadow(
+        offset: CGSize(width: 0, height: -10),
+        blur: 18,
+        color: NSColor(calibratedWhite: 0.0, alpha: 0.32).cgColor
+    )
+    poundStr.draw(in: glyphRect)
+    cg.restoreGState()
 
+    // Directional top-to-bottom inner rim gradient (white 0.28 -> 0.04)
+    let rimRect = cardRect.insetBy(dx: 3.5, dy: 3.5)
+    let rimPath = makeSquirclePath(in: rimRect)
+    cg.saveGState()
+    cg.addPath(rimPath)
+    cg.setLineWidth(7.0)
+    cg.replacePathWithStrokedPath()
+    cg.clip()
+    let rimColors = [
+        NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor,
+        NSColor(calibratedWhite: 1.0, alpha: 0.04).cgColor,
+    ] as CFArray
+    let rimGrad = CGGradient(colorsSpace: cs, colors: rimColors, locations: [0.0, 1.0])!
+    cg.drawLinearGradient(
+        rimGrad,
+        start: CGPoint(x: 512, y: cardRect.maxY),
+        end: CGPoint(x: 512, y: cardRect.minY),
+        options: []
+    )
+    cg.restoreGState()
+
+    cg.restoreGState()
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
 }
